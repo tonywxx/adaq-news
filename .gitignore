@@ -1,0 +1,10 @@
+target/
+tony/
+graphify-out/
+.env
+.codegraph/
+.codex/
+.opencode/
+.workbuddy/
+.codebuddy/
+adaq-news.toml

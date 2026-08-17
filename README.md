@@ -1,1 +1,171 @@
 # adaq-news
+
+> 中文文档 / Chinese: [README.zh-CN.md](README.zh-CN.md)
+
+A news-acquisition library for the adaq quant platform, plus a macOS text-to-speech CLI.
+
+- **Library `adaq_news`**: async financial-news fetching (Eastmoney is the default live source; Cailianpress is kept in the code but not polled by default in v1; English sources FinancialJuice / Google News / Yahoo Finance are also included). Cross-platform, no macOS dependency — publishable to crates.io for the adaq quant program to consume.
+- **CLI `adaq-news`**: monitors news sources in real time, prints to the terminal, and speaks them via macOS `say`; English sources can be translated to Chinese and scored for market impact.
+
+> Scope: this repo only **fetches and scrubs** news. Sentiment/market analysis is an upstream concern (the adaq quant program) that consumes `NewsItem.content`. The CLI's built-in "analysis" is an optional local-LLM enhancement and is not part of the library.
+
+## Build
+
+```bash
+cargo build --release
+```
+
+Requires a Rust edition 2024 toolchain (rustc 1.85+).
+
+## CLI usage
+
+```bash
+adaq-news                 # default: live monitor of all (Eastmoney + FinancialJuice + Google News), display + TTS
+adaq-news live            # same as above (default subcommand)
+adaq-news em              # Eastmoney only
+adaq-news fj              # FinancialJuice only (English source)
+adaq-news gn              # Google News finance search only (English, reliable backup)
+adaq-news yahoo           # Yahoo Finance only (English, best-effort, may be Cloudflare-blocked)
+adaq-news en              # both English sources (FinancialJuice + Google News)
+adaq-news cls             # Cailianpress only (endpoint currently dead; skips and warns once)
+adaq-news once            # fetch once and exit (no loop)
+```
+
+English sources (`financialjuice` / `google` / `yahoo`) are translated to Simplified Chinese before display/speech (see below), then spoken via `say`.
+
+### Global flags (place before the subcommand)
+
+| Flag                         | Description                                                                  | Default                                                |
+| ---------------------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------ |
+| `--config <PATH>`            | Path to the TOML config file                                                 | `./adaq-news.toml` (generated on first run if missing) |
+| `--reset-config`             | Regenerate the default config and exit (asks before overwriting)             | —                                                      |
+| `--no-speech`                | Disable TTS; display only                                                    | off                                                    |
+| `--no-analysis`              | Disable AI market-impact analysis                                            | off                                                    |
+| `--force-translate`          | Force translation of English news even when analysis is on                   | off                                                    |
+| `--language <LANG>`          | Output language for translate/analysis prompts (e.g. `简体中文` / `English`) | `简体中文`                                             |
+| `--general-backend <NAME>`   | Backend for both translation and analysis                                    | `ollama`                                               |
+| `--translate-backend <NAME>` | Backend for translation only (overrides general)                             | general                                                |
+| `--analysis-backend <NAME>`  | Backend for analysis only (overrides general)                                | general                                                |
+| `--say-mode <MODE>`          | What to speak: `both` / `news` / `analysis`                                  | `analysis`                                             |
+| `--rate <RATE>`              | macOS `say` speech rate (words/min)                                          | `380`                                                  |
+| `--voice <VOICE>`            | macOS `say` voice, e.g. `Ting-Ting`                                          | system default                                         |
+| `--backfill <MIN>`           | Backfill window in minutes (announce items this old at startup)              | `0`                                                    |
+| `--interval <SEC>`           | Poll interval in seconds, applied to all sources                             | `15`                                                   |
+
+Examples:
+
+```bash
+adaq-news                            # default rate 380, speaks (Chinese + English sources)
+adaq-news fj                         # listen to FinancialJuice English live finance only
+adaq-news gn                         # listen to Google News English finance only
+adaq-news en --no-speech             # show Chinese translations of both English sources, no sound
+adaq-news --voice Ting-Ting fj       # speak FJ with the named Chinese voice
+adaq-news --rate 250                 # slower speech
+adaq-news --rate 500 --no-speech     # faster, display only
+adaq-news --backfill 30 once         # fetch the last 30 minutes of news then exit
+adaq-news --no-analysis --say-mode news   # speak the original text only (no analysis)
+```
+
+## Translation & analysis (CLI only, not the library)
+
+English items are translated to Simplified Chinese before display/speech, and can be scored for market impact. Both go through a configured LLM backend that speaks the **OpenAI-compatible** or **Anthropic-compatible** API:
+
+- Built-in backend `ollama`: `http://localhost:11434/v1/chat/completions`, model `kaelri/hy-mt2:1.8b`.
+- Built-in backend `lmstudio`: `http://localhost:1234/v1/chat/completions`, model `lmstudio-model` (set the model you loaded under `[llm.lmstudio]`).
+- Any custom OpenAI/Anthropic-compatible endpoint can be defined under `[llm.<name>]` (`compatibility` / `url` / `model` / `api_key`).
+- Backend resolution order: `--*-backend` CLI flag > `[models]` in config > built-in `ollama`.
+- English translation policy: translated only when analysis is off, or when `--force-translate` is set; with analysis on, the original English is analyzed directly (no "translate just to analyze").
+- Failure fallback: a failed translate/analyze call never aborts — translation keeps the original English, analysis is skipped (not spoken).
+
+> Translation/analysis live only in the CLI (`src/translate.rs`); the `adaq_news` library stays a pure fetch layer.
+
+### Configuration file
+
+On first run a default `adaq-news.toml` is written if absent; `--reset-config` regenerates it. Full schema:
+
+```toml
+[general]
+no_speech = false
+no_analysis = false
+force_translate = false
+
+[language]
+output = "简体中文"          # prompt output language
+
+[run]
+mode = "live"              # live / cls / em / fj / gn / yahoo / en / once
+backfill = 0               # minutes
+interval = 15              # seconds
+
+[tts]
+say_mode = "analysis"      # both / news / analysis
+rate = 380
+voice = ""                 # empty = system default voice
+
+[models]
+general = "ollama"         # shared by translate + analysis; or set translate / analysis separately
+
+[llm.ollama]
+compatibility = "openai"
+url = "http://localhost:11434/v1/chat/completions"
+model = "kaelri/hy-mt2:1.8b"
+
+[llm.my-anthropic]         # any custom endpoint
+compatibility = "anthropic"
+url = "https://api.anthropic.com/v1/messages"
+model = "claude-x"
+api_key = "sk-..."
+
+[prompts]
+translate = "翻译成{language}:{text}"
+analysis = "分析新闻，用{language}精简回复其对股市的影响:{text}"
+```
+
+`{language}` is replaced at resolve time with `[language].output`; `{text}` is replaced with the news body. Falls back to the built-in prompts when unset.
+
+## Using as a library (for the adaq quant program)
+
+```rust
+use adaq_news::{Eastmoney, Poller};
+use std::time::Duration;
+
+#[tokio::main]
+async fn main() {
+    let mut poller = Poller::new()
+        .backfill(0)
+        .with_source(Box::new(Eastmoney), Duration::from_secs(10));
+
+    // single sweep
+    for item in poller.poll_once().await {
+        println!("{}: {}", item.source, item.content);
+        // -> hand off to the sentiment layer
+    }
+
+    // or poll forever, one handler per new item
+    poller
+        .run(|item| println!("{}: {}", item.source, item.content))
+        .await;
+}
+```
+
+Core types:
+
+- `NewsSource` — the news-source trait; add a source with a single `impl`.
+- `NewsItem` — a normalized news item (`id` / `source` / `content` / `title` / `timestamp` / `url`).
+- `Cursor` — an opaque per-source "how far we've read" marker, owned by the `Poller`.
+- `Poller` — drives sources on an interval and yields only items newer than the cursor and inside the backfill window.
+
+## Known issues
+
+- **Cailianpress (CLS) endpoint is dead**: the old `cls.cn/nodeapi/updateTelegraphList` returns an app-level 404 as of 2026 (API redone, seems to need signed requests). `sources/cailianpress.rs` stays in the code and the `cls` subcommand still works, ready to be wired back once the endpoint is fixed. Default `live` runs Eastmoney only.
+- **English-source selection & TLS**: with `reqwest`'s default **native-tls (macOS Secure Transport)**, FinancialJuice and Google News work, but Yahoo (Cloudflare) returns a challenge page and CNBC (Akamai) stalls the handshake; rustls flips this around. So native-tls is fixed, and the English set is **FinancialJuice + Google News** (Google News as Yahoo's reliable backup); Yahoo remains a best-effort subcommand only.
+- **FinancialJuice may be rate-limited**: FJ has anti-scraping; rapid requests temporarily return a challenge page (no items fetched, warned once). Normal polling (default 15s) is unaffected; wait a bit after heavy testing.
+
+## Docs
+
+- Domain terms & boundaries: `CONTEXT.md`
+- Architecture decisions (async runtime, etc.): `docs/adr/`
+
+## License
+
+Apache-2.0

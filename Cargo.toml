@@ -1,0 +1,31 @@
+[package]
+name = "adaq-news"
+version = "0.1.0"
+edition = "2024"
+description = "Async financial news acquisition library (Cailianpress & Eastmoney) with a macOS TTS CLI."
+license = "MIT"
+repository = "https://github.com/tony/adaq-news"
+
+[lib]
+name = "adaq_news"
+path = "src/lib.rs"
+
+[[bin]]
+name = "adaq-news"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "process"] }
+reqwest = { version = "0.12", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+thiserror = "1"
+scraper = "0.22"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive"] }
+rss = "2"
+toml = "0.8"
+
+[dev-dependencies]
+httptest = "0.15"

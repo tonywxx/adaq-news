@@ -1,0 +1,119 @@
+# ============================================================
+# adaq-news 配置文件 / adaq-news configuration file
+# 所有字段均可省略，省略时使用内置默认值。
+# All fields are optional; omitted fields use the built-in defaults.
+# 首次运行若无此文件会自动生成；也可用 --reset-config 重新生成。
+# Auto-generated on first run if missing; --reset-config regenerates it.
+# ============================================================
+
+# ---- 运行模式 / Run mode ----
+[run]
+# 监控的新闻源组合 / Which news sources to monitor.
+# 可选值 / One of: live, once, cls, em, fj, gn, yahoo, en
+#   live   监控全部源（默认）/ monitor all sources (default)
+#   once   只抓取一次后退出 / fetch once then exit
+#   cls    Cailianpress 仅此 / Cailianpress only
+#   em     Eastmoney 仅此 / Eastmoney only
+#   fj     FinancialJuice 仅此 / FinancialJuice only
+#   gn     Google News 仅此 / Google News only
+#   yahoo  Yahoo Finance 仅此 / Yahoo Finance only
+#   en     两个英文源 / both English sources
+mode = "live"
+
+# 启动时的回溯窗口（分钟）；0 = 仅启动后的新内容
+# Backfill window in minutes; 0 = only new items after start
+backfill = 0
+
+# 轮询间隔（秒，对所有源生效）
+# Polling interval in seconds (applies to all sources)
+interval = 15
+
+# ---- 通用开关 / General toggles ----
+[general]
+# 禁用 macOS `say` 语音播报（仅显示）/ Disable macOS `say` TTS (display only)
+no_speech = false
+
+# 禁用 AI 实时股市影响分析 / Disable AI real-time stock-impact analysis
+no_analysis = false
+
+# 即使在开启分析时也强制把英文新闻翻译成中文（默认：开启分析时英文新闻不翻译，直接分析英文原文）
+# Force Chinese translation of English news even when analysis is on
+# (default: with analysis on, English news is NOT translated and the original is analyzed)
+force_translate = false
+
+# ---- 语音合成 / Text-to-speech ----
+[tts]
+# 语音播报内容 / What `say` speaks: both, news, or analysis
+#   both     新闻 + 分析 / news body then analysis
+#   news     仅新闻正文 / news body only
+#   analysis 仅分析（无“分析：”前缀）/ analysis only
+say_mode = "analysis"
+
+# `say` 语速（词/分钟）/ Speech rate in words per minute
+rate = 380
+
+# 语音（如 "Ting-Ting"）；留空使用系统默认
+# Voice (e.g. "Ting-Ting"); leave empty for the system default
+voice = ""
+
+# ---- 模型分配 / Model assignment ----
+[models]
+# 单个后端同时用于翻译与分析；设置后忽略下面的 translate/analysis
+# One backend for both translation and analysis; overrides translate/analysis below.
+# general = "ollama"
+
+# 翻译所用后端 / Backend for translation
+# translate = "ollama"
+
+# 分析所用后端 / Backend for analysis
+# analysis = "lmstudio"
+
+# ---- LLM 端点定义 / LLM endpoint definitions ----
+# 每个 llm 项描述一个模型端点 / Each [llm.*] entry describes one model endpoint:
+#   compatibility = "openai"（默认，含 Ollama/LM Studio 的 /v1/chat/completions）或 "anthropic"
+#                  "openai" (default; covers Ollama/LM Studio /v1/chat/completions) or "anthropic"
+#   url          = API 地址 / API URL
+#   model        = 模型名 / 模型 id / model name / id
+#   api_key      = 远端模型密钥；本地模型（ollama/lmstudio）留空 / API key for remote; empty for local
+# 内置已提供 ollama 与 lmstudio，下面仅为覆盖或新增远端的示例。
+# Built-in ollama/lmstudio are provided; the examples below override or add remotes.
+
+[llm.ollama]
+compatibility = "openai"
+url = "http://localhost:11434/v1/chat/completions"
+model = "kaelri/hy-mt2:1.8b"      # 系统默认模型 / default model
+
+[llm.lmstudio]
+compatibility = "openai"
+url = "http://localhost:1234/v1/chat/completions"
+model = "llama-3.1-instruct"      # 改为你实际加载的模型 id / set to your loaded model id
+
+# 远端 OpenAI 示例 / Remote OpenAI example (取消注释并填入 key / uncomment and fill the key)
+# [llm.my-openai]
+# compatibility = "openai"
+# url = "https://api.openai.com/v1/chat/completions"
+# model = "gpt-4o-mini"
+# api_key = "sk-..."
+
+# 远端 Anthropic 示例 / Remote Anthropic example
+# [llm.my-claude]
+# compatibility = "anthropic"
+# url = "https://api.anthropic.com/v1/messages"
+# model = "claude-3-5-haiku-latest"
+# api_key = "sk-ant-..."
+
+# ---- 输出语言 / Output language ----
+# 翻译与分析提示语的输出语言（填入语言名，模型据此输出）。
+# Output language for translation + analysis prompts (a language name the model follows).
+# 可选示例 / Examples: 简体中文, 繁體中文, English, 日本語, 한국어
+# 提示语里的 {language} 占位符会被替换成这里的值。
+# The {language} placeholder in the prompts below is replaced with this value.
+[language]
+output = "中文"
+
+# ---- 提示语模板 / Prompt templates ----
+# {text} 会被替换为新闻正文 / {text} is replaced with the news body.
+# {language} 会被替换为上面的输出语言 / {language} is replaced with the output language above.
+[prompts]
+translate = "翻译成{language}:{text}"
+analysis = "分析新闻，用{language}精简回复其对股市的影响:{text}"
