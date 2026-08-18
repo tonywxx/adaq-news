@@ -11,10 +11,10 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use crate::llm::{ApiCompatibility, Backend};
 use adaq_news::CalendarSource;
 use adaq_news::RunMode;
 use clap::ValueEnum;
-use crate::llm::{ApiCompatibility, Backend};
 
 /// The API compatibility a backend speaks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum, Default)]
@@ -283,7 +283,10 @@ pub fn save_tui_data_sources(
             .collect::<Vec<_>>()
             .join(", ")
     );
-    let cal_val = format!("\"{}\"", calendar_source.replace('\\', "\\\\").replace('"', "\\\""));
+    let cal_val = format!(
+        "\"{}\"",
+        calendar_source.replace('\\', "\\\\").replace('"', "\\\"")
+    );
     let entries: &[(&str, String)] = &[
         ("news_sources", format!("news_sources = {news_val}")),
         ("calendar_source", format!("calendar_source = {cal_val}")),
@@ -371,7 +374,8 @@ mod save_tests {
     use super::*;
 
     fn blank() -> String {
-        "[run]\nmode = \"live\"\n\n[tui]\ndefault_language = \"en\"\ndefault_tab = \"home\"\n".to_string()
+        "[run]\nmode = \"live\"\n\n[tui]\ndefault_language = \"en\"\ndefault_tab = \"home\"\n"
+            .to_string()
     }
 
     #[test]
@@ -381,7 +385,10 @@ mod save_tests {
             "tui",
             &[
                 ("news_sources", "news_sources = [\"a\"]".to_string()),
-                ("calendar_source", "calendar_source = \"investing\"".to_string()),
+                (
+                    "calendar_source",
+                    "calendar_source = \"investing\"".to_string(),
+                ),
             ],
         );
         assert!(out.contains("default_language = \"en\""));

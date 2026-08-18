@@ -14,7 +14,7 @@ use adaq_news::{CalendarEvent, CalendarSource, Poller, RunMode};
 use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
 use clap::{Parser, Subcommand};
 use reqwest::Client;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{Notify, mpsc};
 
 mod cli_config;
 mod llm;
@@ -237,7 +237,8 @@ async fn main() {
     if matches!(cli.cmd, Some(Commands::Tui)) {
         let rc_for_tui = rc.clone();
         let config_path_for_tui = config_path.clone();
-        match tokio::task::spawn_blocking(move || tui::run(&rc_for_tui, &config_path_for_tui)).await {
+        match tokio::task::spawn_blocking(move || tui::run(&rc_for_tui, &config_path_for_tui)).await
+        {
             Ok(Ok(())) => return,
             Ok(Err(e)) => {
                 eprintln!("错误：TUI 退出异常：{e}");
@@ -384,9 +385,7 @@ async fn present(http: &Client, item: &NewsItem, rc: &cli_config::RuntimeConfig)
     // sources) is what gets spoken.
     let content = item.content.clone();
     let translation = if do_translate {
-        Some(
-            llm::translate(http, &content, &mc.translate_backend, &mc.translate_prompt).await,
-        )
+        Some(llm::translate(http, &content, &mc.translate_backend, &mc.translate_prompt).await)
     } else {
         None
     };

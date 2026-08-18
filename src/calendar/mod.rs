@@ -149,7 +149,7 @@ impl CalendarSource {
                         events,
                         served: CalendarSource::Investing,
                         fell_back: false,
-                    })
+                    });
                 }
                 Err(first) => match try_one(CalendarSource::Wallstreetcn).await {
                     Ok(events) => {
@@ -157,10 +157,10 @@ impl CalendarSource {
                             events,
                             served: CalendarSource::Wallstreetcn,
                             fell_back: true,
-                        })
+                        });
                     }
                     Err(second) => {
-                        return Err(format!("investing: {first}; wallstreetcn: {second}"))
+                        return Err(format!("investing: {first}; wallstreetcn: {second}"));
                     }
                 },
             }

@@ -185,7 +185,14 @@ pub struct Preset {
 pub static PRESETS: &[Preset] = &[
     Preset {
         mode: RunMode::Live,
-        source_ids: &["eastmoney", "jin10", "sina", "10jqka", "financialjuice", "google"],
+        source_ids: &[
+            "eastmoney",
+            "jin10",
+            "sina",
+            "10jqka",
+            "financialjuice",
+            "google",
+        ],
         tui_cycle: true,
     },
     Preset {
@@ -231,7 +238,14 @@ pub static PRESETS: &[Preset] = &[
     // `Once` reuses the Live source set but is not a live TUI mode.
     Preset {
         mode: RunMode::Once,
-        source_ids: &["eastmoney", "jin10", "sina", "10jqka", "financialjuice", "google"],
+        source_ids: &[
+            "eastmoney",
+            "jin10",
+            "sina",
+            "10jqka",
+            "financialjuice",
+            "google",
+        ],
         tui_cycle: false,
     },
     Preset {
@@ -415,7 +429,11 @@ mod tests {
             let count = PRESETS.iter().filter(|p| p.mode == m).count();
             assert_eq!(count, 1, "mode {m:?} should have exactly one preset");
         }
-        assert_eq!(PRESETS.len(), all.len(), "preset count drifted from mode count");
+        assert_eq!(
+            PRESETS.len(),
+            all.len(),
+            "preset count drifted from mode count"
+        );
     }
 
     #[test]
@@ -423,8 +441,14 @@ mod tests {
         let modes = tui_modes();
         assert!(modes.contains(&RunMode::Live));
         assert!(modes.contains(&RunMode::Tonghuashun));
-        assert!(!modes.contains(&RunMode::Once), "Once is not a live TUI mode");
-        assert!(!modes.contains(&RunMode::Yahoo), "Yahoo is best-effort only");
+        assert!(
+            !modes.contains(&RunMode::Once),
+            "Once is not a live TUI mode"
+        );
+        assert!(
+            !modes.contains(&RunMode::Yahoo),
+            "Yahoo is best-effort only"
+        );
         assert_eq!(modes.len(), 9);
     }
 }

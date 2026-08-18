@@ -7,9 +7,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, Clear, List, ListItem, Paragraph, Row, Table, Tabs, Wrap,
-};
+use ratatui::widgets::{Block, Clear, List, ListItem, Paragraph, Row, Table, Tabs, Wrap};
 
 use super::i18n::{self, I18n};
 use super::{App, PickerItem, Tab, picker_items};

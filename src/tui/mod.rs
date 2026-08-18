@@ -194,7 +194,12 @@ struct App {
 }
 
 impl App {
-    fn new(rc: RuntimeConfig, config_path: String, handle: Handle, tx: mpsc::Sender<UiEvent>) -> Self {
+    fn new(
+        rc: RuntimeConfig,
+        config_path: String,
+        handle: Handle,
+        tx: mpsc::Sender<UiEvent>,
+    ) -> Self {
         // Startup language comes from `[tui].default_language`, else English.
         let lang = rc
             .tui_default_language
@@ -382,13 +387,8 @@ impl App {
         self.spawn(async move {
             let translation = if do_translate {
                 Some(
-                    llm::translate(
-                        &http,
-                        &content,
-                        &mc.translate_backend,
-                        &mc.translate_prompt,
-                    )
-                    .await,
+                    llm::translate(&http, &content, &mc.translate_backend, &mc.translate_prompt)
+                        .await,
                 )
             } else {
                 None
