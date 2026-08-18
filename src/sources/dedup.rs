@@ -30,3 +30,54 @@ pub fn keep_newer(items: Vec<NewsItem>, since_ts: i64) -> (Vec<NewsItem>, String
     }
     (out, max_ts.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+
+    fn item(id: &str, ts: i64) -> NewsItem {
+        NewsItem {
+            id: id.into(),
+            source: "test",
+            content: "hello".into(),
+            title: None,
+            timestamp: Some(Utc.timestamp_opt(ts, 0).unwrap()),
+            url: None,
+        }
+    }
+
+    #[test]
+    fn keeps_only_strictly_newer() {
+        let (kept, next) = keep_newer(
+            vec![item("old", 100), item("same", 200), item("new", 300)],
+            200,
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, "new");
+        assert_eq!(next, "300");
+    }
+
+    #[test]
+    fn drops_items_without_timestamp() {
+        let (kept, _) = keep_newer(
+            vec![NewsItem {
+                id: "no-ts".into(),
+                source: "test",
+                content: "x".into(),
+                title: None,
+                timestamp: None,
+                url: None,
+            }],
+            0,
+        );
+        assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn nothing_newer_keeps_cursor() {
+        let (kept, next) = keep_newer(vec![item("old", 50)], 200);
+        assert!(kept.is_empty());
+        assert_eq!(next, "200");
+    }
+}

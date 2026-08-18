@@ -1,10 +1,20 @@
 [package]
-name = "adaq-news"
-version = "0.1.0"
+description = "Async financial news acquisition library (Cailianpress & Eastmoney) with a MacOS TTS CLI."
 edition = "2024"
-description = "Async financial news acquisition library (Cailianpress & Eastmoney) with a macOS TTS CLI."
+homepage = "https://github.com/tonywxx/adaq-talib"
+keywords = [
+  "news",
+  "financial",
+  "quant-news",
+  "adaq-news",
+  "financial-news",
+]
 license = "MIT"
-repository = "https://github.com/tony/adaq-news"
+name = "adaq-news"
+readme = "README.md"
+repository = "https://github.com/tonywxx/adaq-news"
+rust-version = "1.85"
+version = "0.1.1"
 
 [lib]
 name = "adaq_news"
@@ -15,17 +25,21 @@ name = "adaq-news"
 path = "src/main.rs"
 
 [dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "process"] }
-reqwest = { version = "0.12", features = ["json"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-chrono = "0.4"
-thiserror = "1"
-scraper = "0.22"
 async-trait = "0.1"
-clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+chrono = "0.4"
+chrono-tz = "0.10"
+clap = {version = "4", features = ["derive"]}
+reqwest = {version = "0.13", features = ["json"]}
 rss = "2"
-toml = "0.8"
+scraper = "0.27"
+serde = {version = "1", features = ["derive"]}
+serde_json = "1"
+thiserror = "2"
+tokio = {version = "1", features = ["macros", "rt-multi-thread", "time", "process"]}
+toml = "1.1"
+ratatui = "0.29"
+crossterm = "0.29"
 
 [dev-dependencies]
-httptest = "0.15"
+httptest = "0.16"

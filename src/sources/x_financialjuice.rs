@@ -9,60 +9,97 @@
 //! unix-second cursor shared with the RSS feed: a Twitter status id is a
 //! snowflake that encodes its creation time, so we decode it to a timestamp and
 //! filter by `since`.
+//!
+//! It implements the [`NewsSource`] seam like any other source, so the
+//! FinancialJuice fallback is a plain adapter swap rather than a cross-module
+//! call, and tests can substitute a mock fallback.
 
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reqwest::Client;
 
 use crate::error::NewsError;
 use crate::model::{Cursor, FetchResult, NewsItem};
+use crate::source::NewsSource;
 use crate::sources::dedup::keep_newer;
+use crate::sources::http::{CHROME_UA, get_text, shared_client};
 
 const X_URL: &str = "https://x.com/financialjuice";
 
 /// Twitter snowflake epoch (ms since 1970-01-01).
 const SNOWFLAKE_EPOCH_MS: i64 = 1_288_834_974_657;
 
-/// Fetch recent posts from the account's X guest page. Items use the same
-/// source id as the RSS feed (`financialjuice`) so display/TTS are unchanged.
-pub async fn fetch(client: &Client, since: &Cursor) -> Result<FetchResult, NewsError> {
-    let (status, _headers, body) = crate::sources::http::get_text(
-        client,
-        X_URL,
-        "x.com",
-        crate::sources::http::CHROME_UA,
-        None,
-        Some("text/html"),
-    )
-    .await?;
+/// The X-guest-page scraper as a [`NewsSource`]. Uses the same source id as the
+/// RSS feed (`financialjuice`) so display/TTS are unchanged.
+pub struct XFinancialJuice {
+    client: Client,
+}
 
-    if !status.is_success() {
-        return Err(
-            if status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-            {
-                NewsError::RateLimited(None)
-            } else {
-                NewsError::UpstreamStatus(status.as_u16())
-            },
-        );
+impl XFinancialJuice {
+    pub fn new() -> Self {
+        Self {
+            client: shared_client(),
+        }
+    }
+}
+
+impl Default for XFinancialJuice {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl NewsSource for XFinancialJuice {
+    fn id(&self) -> &'static str {
+        "financialjuice"
     }
 
-    let items = parse_x_html(&body);
-    if items.is_empty() {
-        // No posts extracted — most likely a bot-check / login wall rather than a
-        // genuinely empty timeline. Surface it so the poller backs off.
-        return Err(NewsError::UnparseableBody);
+    fn display_name(&self) -> &'static str {
+        "FinancialJuice (X)"
     }
 
-    let since_ts: i64 = since.parse().unwrap_or(0);
-    // Dedup against the shared cursor (unix seconds); advance it to the newest
-    // timestamp seen so the next poll starts where this one left off.
-    let (out, next_cursor) = keep_newer(items, since_ts);
+    async fn fetch(&self, since: &Cursor) -> Result<FetchResult, NewsError> {
+        let (status, _headers, body) = get_text(
+            &self.client,
+            X_URL,
+            "x.com",
+            CHROME_UA,
+            None,
+            Some("text/html"),
+        )
+        .await?;
 
-    Ok(FetchResult {
-        items: out,
-        next_cursor,
-    })
+        if !status.is_success() {
+            return Err(
+                if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                {
+                    NewsError::RateLimited(None)
+                } else {
+                    NewsError::UpstreamStatus(status.as_u16())
+                },
+            );
+        }
+
+        let items = parse_x_html(&body);
+        if items.is_empty() {
+            // No posts extracted — most likely a bot-check / login wall rather
+            // than a genuinely empty timeline. Surface it so the poller backs
+            // off.
+            return Err(NewsError::UnparseableBody);
+        }
+
+        let since_ts: i64 = since.parse().unwrap_or(0);
+        // Dedup against the shared cursor (unix seconds); advance it to the
+        // newest timestamp seen so the next poll starts where this one left off.
+        let (out, next_cursor) = keep_newer(items, since_ts);
+
+        Ok(FetchResult {
+            items: out,
+            next_cursor,
+        })
+    }
 }
 
 /// Parse tweet posts out of the X guest page HTML. Best-effort: each `<article>`

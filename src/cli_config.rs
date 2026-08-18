@@ -1,16 +1,20 @@
-//! Configuration for adaq-news: every CLI option is mirrored here so a single
-//! TOML file can drive the whole run. A "backend" is any model endpoint
-//! described by an API compatibility (OpenAI- or Anthropic-compatible), a `url`,
-//! a `model` name, and an optional `api_key`. CLI flags override the file, which
-//! overrides the built-in defaults.
+//! CLI-side configuration: TOML loading, CLI-override resolution, and TTS
+//! settings. The LLM [`Backend`](crate::llm::Backend) type, prompt rendering,
+//! and translation/analysis calls live in the `llm` module, so this file stays
+//! a pure config layer.
 //!
-//! The default config text (used for first-run generation and `--reset-config`)
-//! lives in `adaq-news.toml.example` and is embedded via `include_str!`.
+//! Lives in the binary, not the library, because per `CONTEXT.md` the library
+//! is a fetch layer — TTS and LLM analysis are CLI concerns. The library only
+//! needs [`RunMode`](adaq_news::RunMode) (which sources to run), which lives
+//! with the source registry.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use adaq_news::CalendarSource;
+use adaq_news::RunMode;
 use clap::ValueEnum;
+use crate::llm::{ApiCompatibility, Backend};
 
 /// The API compatibility a backend speaks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum, Default)]
@@ -35,60 +39,6 @@ impl SayMode {
     }
 }
 
-/// Which news sources to monitor — mirrors the CLI subcommands.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum RunMode {
-    /// Monitor all news sources (default)
-    #[default]
-    Live,
-    /// Cailianpress only
-    Cls,
-    /// Eastmoney only
-    Em,
-    /// FinancialJuice (English) only
-    Fj,
-    /// Google News (English) only
-    Gn,
-    /// Yahoo Finance (English) only
-    Yahoo,
-    /// Both English sources (FinancialJuice + Google News)
-    En,
-    /// Fetch once and exit (no loop)
-    Once,
-}
-
-impl RunMode {
-    /// Parse a config string into `RunMode`.
-    pub fn parse(s: &str) -> RunMode {
-        match s {
-            "cls" => RunMode::Cls,
-            "em" => RunMode::Em,
-            "fj" => RunMode::Fj,
-            "gn" => RunMode::Gn,
-            "yahoo" => RunMode::Yahoo,
-            "en" => RunMode::En,
-            "once" => RunMode::Once,
-            _ => RunMode::Live,
-        }
-    }
-}
-
-/// The API compatibility a backend speaks.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ApiCompatibility {
-    OpenAI,
-    Anthropic,
-}
-
-/// A fully-resolved model endpoint we can send a request to.
-#[derive(Clone, Debug)]
-pub struct Backend {
-    pub compatibility: ApiCompatibility,
-    pub url: String,
-    pub model: String,
-    pub api_key: String,
-}
-
 /// Default output language for translation + analysis prompts (Simplified Chinese).
 const DEFAULT_LANGUAGE: &str = "简体中文";
 
@@ -96,29 +46,6 @@ const DEFAULT_LANGUAGE: &str = "简体中文";
 /// configured output language; `{text}` is replaced per news item.
 const DEFAULT_TRANSLATE_PROMPT: &str = "翻译成{language}:{text}";
 const DEFAULT_ANALYSIS_PROMPT: &str = "分析新闻，用{language}精简回复其对股市的影响:{text}";
-const ANTHROPIC_MAX_TOKENS: u32 = 1024;
-
-/// Default OpenAI-compatible endpoint for a locally-running Ollama.
-fn builtin_ollama() -> Backend {
-    Backend {
-        compatibility: ApiCompatibility::OpenAI,
-        url: "http://localhost:11434/v1/chat/completions".to_string(),
-        model: "kaelri/hy-mt2:1.8b".to_string(),
-        api_key: String::new(),
-    }
-}
-
-/// Default OpenAI-compatible endpoint for a locally-running LM Studio. The
-/// model id must be set by the user in `[llm.lmstudio]` (it depends on
-/// what they loaded); this placeholder is only used if they don't override it.
-fn builtin_lmstudio() -> Backend {
-    Backend {
-        compatibility: ApiCompatibility::OpenAI,
-        url: "http://localhost:1234/v1/chat/completions".to_string(),
-        model: "lmstudio-model".to_string(),
-        api_key: String::new(),
-    }
-}
 
 // ---- TOML schema ----
 
@@ -145,6 +72,12 @@ pub struct Config {
     /// Prompt templates; `{text}` is replaced with the news body.
     #[serde(default)]
     prompts: PromptsSection,
+    /// Economic-calendar settings.
+    #[serde(default)]
+    calendar: CalendarSection,
+    /// Interactive TUI settings (language, opening tab, remembered sources).
+    #[serde(default)]
+    tui: TuiSection,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -189,6 +122,27 @@ struct PromptsSection {
     analysis: Option<String>,
 }
 
+#[derive(serde::Deserialize, Default)]
+struct CalendarSection {
+    /// Calendar provider: "investing" (default) or "wallstreetcn".
+    source: Option<String>,
+    /// Show events from the last N days at startup.
+    days: Option<u64>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct TuiSection {
+    /// TUI startup language: "en" (default) or "zh".
+    default_language: Option<String>,
+    /// TUI opening tab: "calendar" (default) or "news".
+    default_tab: Option<String>,
+    /// News source ids the TUI starts with, as set by the in-app `f` picker.
+    /// When present and non-empty it overrides the language-default set.
+    news_sources: Option<Vec<String>>,
+    /// Calendar source id the TUI starts with, as set by the `f` picker.
+    calendar_source: Option<String>,
+}
+
 #[derive(serde::Deserialize)]
 struct BackendConf {
     /// "openai" (default) or "anthropic".
@@ -223,6 +177,16 @@ pub struct RuntimeConfig {
     pub no_analysis: bool,
     pub force_translate: bool,
     pub mode: RunMode,
+    pub calendar_source: CalendarSource,
+    pub calendar_days: u64,
+    /// TUI startup language override ("en" / "zh"), if set in `[tui]`.
+    pub tui_default_language: Option<String>,
+    /// TUI opening tab override ("calendar" / "news"), if set in `[tui]`.
+    pub tui_default_tab: Option<String>,
+    /// TUI news source ids remembered by the `f` picker, if any.
+    pub tui_news_sources: Option<Vec<String>>,
+    /// TUI calendar source id remembered by the `f` picker, if any.
+    pub tui_calendar_source: Option<String>,
 }
 
 /// CLI values that override the config file. `None` means "not passed on the
@@ -242,6 +206,7 @@ pub struct CliOverrides {
     pub backfill: Option<u64>,
     pub interval: Option<u64>,
     pub mode: Option<RunMode>,
+    pub calendar_source: Option<CalendarSource>,
 }
 
 // ---- loading ----
@@ -297,6 +262,222 @@ pub fn write_default_config(path: &str) -> std::io::Result<()> {
     std::fs::write(path, DEFAULT_CONFIG)
 }
 
+/// Persist the TUI's selected data sources into the `[tui]` table of the config
+/// at `path`. Best-effort: errors are returned as a string so the caller can
+/// surface them without crashing the TUI. Every other key and section — and
+/// their comments — is preserved; only the `news_sources` / `calendar_source`
+/// lines inside `[tui]` are (re)written.
+pub fn save_tui_data_sources(
+    path: &str,
+    news_sources: &[&str],
+    calendar_source: &str,
+) -> Result<(), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("读取配置失败: {e}"))?;
+    // Format the values as TOML inline syntax directly. `toml::to_string`
+    // requires a top-level table, so it can't serialize a bare array/string.
+    let news_val = format!(
+        "[{}]",
+        news_sources
+            .iter()
+            .map(|s| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let cal_val = format!("\"{}\"", calendar_source.replace('\\', "\\\\").replace('"', "\\\""));
+    let entries: &[(&str, String)] = &[
+        ("news_sources", format!("news_sources = {news_val}")),
+        ("calendar_source", format!("calendar_source = {cal_val}")),
+    ];
+    let new_text = upsert_in_table(&text, "tui", entries);
+    std::fs::write(path, new_text).map_err(|e| format!("写入配置失败: {e}"))?;
+    Ok(())
+}
+
+/// Insert or update `key = value` lines inside the `[table]` section of `text`
+/// (header matched exactly — `[tui]`, not `[tui.x]`). All other keys in the
+/// section and every other section, including comments, are preserved. If the
+/// table is absent it is appended to the end of the file.
+fn upsert_in_table(text: &str, table: &str, entries: &[(&str, String)]) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let header = format!("[{table}]");
+    let mut header_idx = None;
+    for (i, l) in lines.iter().enumerate() {
+        // Drop a trailing comment before comparing the bare header.
+        let bare = l.trim_start().split('#').next().unwrap_or("").trim();
+        if bare == header {
+            header_idx = Some(i);
+            break;
+        }
+    }
+
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    match header_idx {
+        None => {
+            out.extend(lines.iter().map(|l| l.to_string()));
+            if matches!(out.last(), Some(last) if !last.is_empty()) {
+                out.push(String::new());
+            }
+            out.push(header);
+            for (_, line) in entries {
+                out.push(line.clone());
+            }
+        }
+        Some(h) => {
+            out.extend(lines[..=h].iter().map(|l| l.to_string()));
+            // Collect the block after the header up to the next `[...]` header.
+            let mut block: Vec<String> = Vec::new();
+            let mut i = h + 1;
+            while i < lines.len() {
+                if lines[i].trim_start().starts_with('[') {
+                    break;
+                }
+                block.push(lines[i].to_string());
+                i += 1;
+            }
+            let mut inserted: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for bl in &block {
+                let key = bl
+                    .trim_start()
+                    .split(|c: char| c.is_whitespace() || c == '=' || c == '#')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                match entries.iter().find(|(k, _)| *k == key) {
+                    Some((_, line)) => {
+                        out.push(line.clone());
+                        inserted.insert(key);
+                    }
+                    None => out.push(bl.clone()),
+                }
+            }
+            // Append entries that had no existing line in the block.
+            for (k, line) in entries {
+                if inserted.insert(k) {
+                    out.push(line.clone());
+                }
+            }
+            // Remaining lines after the block.
+            while i < lines.len() {
+                out.push(lines[i].to_string());
+                i += 1;
+            }
+        }
+    }
+    out.join("\n")
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+
+    fn blank() -> String {
+        "[run]\nmode = \"live\"\n\n[tui]\ndefault_language = \"en\"\ndefault_tab = \"home\"\n".to_string()
+    }
+
+    #[test]
+    fn upsert_appends_new_keys_to_existing_tui() {
+        let out = upsert_in_table(
+            &blank(),
+            "tui",
+            &[
+                ("news_sources", "news_sources = [\"a\"]".to_string()),
+                ("calendar_source", "calendar_source = \"investing\"".to_string()),
+            ],
+        );
+        assert!(out.contains("default_language = \"en\""));
+        assert!(out.contains("default_tab = \"home\""));
+        assert!(out.contains("news_sources = [\"a\"]"));
+        assert!(out.contains("calendar_source = \"investing\""));
+        // Other sections untouched.
+        assert!(out.contains("[run]"));
+        assert!(out.contains("mode = \"live\""));
+    }
+
+    #[test]
+    fn upsert_replaces_existing_key_in_place() {
+        let input = "[tui]\ndefault_language = \"en\"\ncalendar_source = \"investing\"\n";
+        let out = upsert_in_table(
+            input,
+            "tui",
+            &[(
+                "calendar_source",
+                "calendar_source = \"wallstreetcn\"".to_string(),
+            )],
+        );
+        assert!(out.contains("calendar_source = \"wallstreetcn\""));
+        assert!(!out.contains("calendar_source = \"investing\""));
+        assert!(out.contains("default_language = \"en\""));
+        // No duplicate calendar_source lines.
+        assert_eq!(out.matches("calendar_source =").count(), 1);
+    }
+
+    #[test]
+    fn upsert_appends_missing_table() {
+        let input = "[run]\nmode = \"live\"\n";
+        let out = upsert_in_table(
+            input,
+            "tui",
+            &[("news_sources", "news_sources = [\"a\"]".to_string())],
+        );
+        assert!(out.contains("[tui]"));
+        assert!(out.contains("news_sources = [\"a\"]"));
+        assert!(out.contains("[run]"));
+    }
+
+    #[test]
+    fn save_round_trips_through_a_real_file() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("adaq_save_roundtrip.toml");
+        std::fs::write(
+            &path,
+            "[run]\nmode = \"live\"\n\n[tui]\ndefault_language = \"en\"\n",
+        )
+        .unwrap();
+        save_tui_data_sources(
+            path.to_str().unwrap(),
+            &["cailianpress", "eastmoney", "financialjuice"],
+            "wallstreetcn",
+        )
+        .expect("save should succeed");
+
+        // The written file must be valid TOML and parse back to the values.
+        let cfg = load(Some(path.to_str().unwrap()));
+        let sources = cfg.tui.news_sources.unwrap();
+        assert_eq!(
+            sources,
+            vec![
+                "cailianpress".to_string(),
+                "eastmoney".to_string(),
+                "financialjuice".to_string()
+            ]
+        );
+        assert_eq!(cfg.tui.calendar_source.unwrap(), "wallstreetcn");
+        // Pre-existing keys survive.
+        assert_eq!(cfg.tui.default_language.unwrap(), "en");
+        assert_eq!(cfg.run.mode.unwrap(), "live");
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn save_updates_existing_keys_in_place() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("adaq_save_update.toml");
+        std::fs::write(
+            &path,
+            "[tui]\nnews_sources = [\"old\"]\ncalendar_source = \"investing\"\n",
+        )
+        .unwrap();
+        save_tui_data_sources(path.to_str().unwrap(), &["new"], "investing").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("news_sources = [\"new\"]"));
+        // No duplicate news_sources / calendar_source lines.
+        assert_eq!(text.matches("news_sources =").count(), 1);
+        assert_eq!(text.matches("calendar_source =").count(), 1);
+        std::fs::remove_file(&path).ok();
+    }
+}
+
 // ---- resolution ----
 
 fn conf_to_backend(bc: &BackendConf) -> Backend {
@@ -319,8 +500,8 @@ fn lookup_backend(name: &str, cfg: &Config) -> Result<Backend, String> {
         return Ok(conf_to_backend(bc));
     }
     match name {
-        "ollama" => Ok(builtin_ollama()),
-        "lmstudio" => Ok(builtin_lmstudio()),
+        "ollama" => Ok(crate::llm::builtin_ollama()),
+        "lmstudio" => Ok(crate::llm::builtin_lmstudio()),
         other => Err(format!(
             "未找到后端 '{other}'，请在配置 [llm] 中定义，或使用内置的 ollama / lmstudio"
         )),
@@ -420,6 +601,23 @@ pub fn resolve(cfg: &Config, o: &CliOverrides) -> RuntimeConfig {
         .mode
         .or_else(|| cfg.run.mode.as_deref().map(RunMode::parse))
         .unwrap_or_default();
+    // Unknown CLI/config strings fall back to the built-in default (investing).
+    let calendar_source = o
+        .calendar_source
+        .or_else(|| {
+            cfg.calendar
+                .source
+                .as_deref()
+                .and_then(CalendarSource::parse)
+        })
+        .unwrap_or_default();
+    let calendar_days = cfg.calendar.days.unwrap_or(7);
+    // TUI settings are passed through as raw strings; the TUI parses them
+    // (unknown values fall back to its built-in defaults there).
+    let tui_default_language = cfg.tui.default_language.clone();
+    let tui_default_tab = cfg.tui.default_tab.clone();
+    let tui_news_sources = cfg.tui.news_sources.clone();
+    let tui_calendar_source = cfg.tui.calendar_source.clone();
 
     RuntimeConfig {
         model,
@@ -432,6 +630,12 @@ pub fn resolve(cfg: &Config, o: &CliOverrides) -> RuntimeConfig {
         no_analysis,
         force_translate,
         mode,
+        calendar_source,
+        calendar_days,
+        tui_default_language,
+        tui_default_tab,
+        tui_news_sources,
+        tui_calendar_source,
     }
 }
 
@@ -442,24 +646,10 @@ pub fn should_translate(is_english: bool, analyze_on: bool, force_translate: boo
     is_english && (!analyze_on || force_translate)
 }
 
-/// Substitute `{text}` in a template with `body`; if the template has no
-/// placeholder we just append the body so the news is never dropped.
-pub fn render_prompt(template: &str, body: &str) -> String {
-    if template.contains("{text}") {
-        template.replace("{text}", body)
-    } else {
-        format!("{template}{body}")
-    }
-}
-
-/// Default `max_tokens` for Anthropic requests (required by their API).
-pub const fn anthropic_max_tokens() -> u32 {
-    ANTHROPIC_MAX_TOKENS
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm;
 
     /// Minimal config with everything at its built-in default.
     fn base_config() -> Config {
@@ -476,24 +666,10 @@ mod tests {
     }
 
     #[test]
-    fn run_mode_parse_all_values() {
-        assert_eq!(RunMode::parse("live"), RunMode::Live);
-        assert_eq!(RunMode::parse("once"), RunMode::Once);
-        assert_eq!(RunMode::parse("cls"), RunMode::Cls);
-        assert_eq!(RunMode::parse("em"), RunMode::Em);
-        assert_eq!(RunMode::parse("fj"), RunMode::Fj);
-        assert_eq!(RunMode::parse("gn"), RunMode::Gn);
-        assert_eq!(RunMode::parse("yahoo"), RunMode::Yahoo);
-        assert_eq!(RunMode::parse("en"), RunMode::En);
-        // Unknown strings fall back to Live.
-        assert_eq!(RunMode::parse("bogus"), RunMode::Live);
-    }
-
-    #[test]
     fn render_prompt_substitutes_or_appends() {
-        assert_eq!(render_prompt("翻译：{text}", "hello"), "翻译：hello");
+        assert_eq!(llm::render_prompt("翻译：{text}", "hello"), "翻译：hello");
         // No placeholder: the body is appended so the news is never dropped.
-        assert_eq!(render_prompt("分析：", "news body"), "分析：news body");
+        assert_eq!(llm::render_prompt("分析：", "news body"), "分析：news body");
     }
 
     #[test]
@@ -517,6 +693,8 @@ mod tests {
         assert!(!rc.no_speech);
         assert!(!rc.no_analysis);
         assert_eq!(rc.mode, RunMode::Live);
+        assert_eq!(rc.calendar_source, CalendarSource::Investing);
+        assert_eq!(rc.calendar_days, 7);
         // Default prompts, with the default language (简体中文) baked in.
         assert_eq!(rc.model.translate_prompt, "翻译成简体中文:{text}");
         assert_eq!(
@@ -715,6 +893,77 @@ force_translate = true"#,
         )
         .unwrap();
         assert!(resolve(&cfg, &CliOverrides::default()).force_translate);
+    }
+
+    #[test]
+    fn resolve_calendar_config_used_when_no_cli() {
+        let cfg: Config = toml::from_str(
+            r#"[calendar]
+source = "wallstreetcn"
+days = 3"#,
+        )
+        .unwrap();
+        let rc = resolve(&cfg, &CliOverrides::default());
+        assert_eq!(rc.calendar_source, CalendarSource::Wallstreetcn);
+        assert_eq!(rc.calendar_days, 3);
+    }
+
+    #[test]
+    fn resolve_calendar_cli_overrides_config() {
+        let cfg: Config = toml::from_str(
+            r#"[calendar]
+source = "wallstreetcn""#,
+        )
+        .unwrap();
+        let o = CliOverrides {
+            calendar_source: Some(CalendarSource::Investing),
+            ..Default::default()
+        };
+        let rc = resolve(&cfg, &o);
+        assert_eq!(rc.calendar_source, CalendarSource::Investing);
+    }
+
+    #[test]
+    fn resolve_calendar_unknown_source_falls_back_to_default() {
+        let cfg: Config = toml::from_str(
+            r#"[calendar]
+source = "bogus""#,
+        )
+        .unwrap();
+        let rc = resolve(&cfg, &CliOverrides::default());
+        assert_eq!(rc.calendar_source, CalendarSource::Investing);
+    }
+
+    #[test]
+    fn resolve_calendar_wscn_alias_parses() {
+        let cfg: Config = toml::from_str(
+            r#"[calendar]
+source = "wscn""#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve(&cfg, &CliOverrides::default()).calendar_source,
+            CalendarSource::Wallstreetcn
+        );
+    }
+
+    #[test]
+    fn resolve_tui_defaults_passthrough() {
+        // Default TUI settings are absent.
+        let rc = resolve(&base_config(), &CliOverrides::default());
+        assert!(rc.tui_default_language.is_none());
+        assert!(rc.tui_default_tab.is_none());
+
+        // `[tui]` values are passed through verbatim (parsed by the TUI).
+        let cfg: Config = toml::from_str(
+            r#"[tui]
+default_language = "zh"
+default_tab = "news""#,
+        )
+        .unwrap();
+        let rc = resolve(&cfg, &CliOverrides::default());
+        assert_eq!(rc.tui_default_language.as_deref(), Some("zh"));
+        assert_eq!(rc.tui_default_tab.as_deref(), Some("news"));
     }
 
     #[test]

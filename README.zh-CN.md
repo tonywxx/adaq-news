@@ -20,15 +20,19 @@ cargo build --release
 ## CLI 用法
 
 ```bash
-adaq-news                 # 默认：实时监听全部（东方财富 + FinancialJuice + Google News），显示 + 语音播报
+adaq-news                 # 默认：实时监听全部（东方财富 + 金十数据 + 新浪7x24 + 同花顺 + FinancialJuice + Google News），显示 + 语音播报
 adaq-news live            # 同上（默认子命令）
 adaq-news em              # 仅东方财富
 adaq-news fj              # 仅 FinancialJuice（英文源）
 adaq-news gn              # 仅 Google News 财经搜索（英文源，稳定备份）
 adaq-news yahoo           # 仅 Yahoo Finance（英文源，尽力而为，可能被 Cloudflare 拦）
 adaq-news en              # 仅两个英文源（FinancialJuice + Google News）
+adaq-news jin10           # 仅金十数据中文快讯
+adaq-news sina            # 仅新浪财经 7x24 中文快讯
+adaq-news ths             # 仅同花顺中文快讯
 adaq-news cls             # 仅财联社（接口当前失效，会跳过并告警一次）
 adaq-news once            # 单次抓取后退出（不循环）
+adaq-news tui             # 启动交互式 TUI（财经日历 + 新闻，多语言）
 ```
 
 英文源（`financialjuice` / `google` / `yahoo`）抓到后，CLI 会先把内容译成中文（见下方"翻译与分析"），再用 `say` 播报。
@@ -64,7 +68,34 @@ adaq-news --rate 250                 # 慢速播报
 adaq-news --rate 500 --no-speech     # 快速、只显示不发声
 adaq-news --backfill 30 once         # 抓取最近 30 分钟新闻后退出
 adaq-news --no-analysis --say-mode news   # 只播报原文（不分析）
+adaq-news --calendar                       # 只打印财经日历窗口后退出
+adaq-news --calendar --calendar-source wallstreetcn   # 同上，但强制用华尔街见闻源
 ```
+
+## 财经日历
+
+每次启动都会打印一段**近一周的财经日历**横幅（回看 `calendar.days` 天，默认 7 天）。支持两个数据源：
+
+- **`investing`**（默认）—— Investing.com 财经日历。该接口位于 Cloudflare 之后；若拉取失败，CLI 会**自动回退**到华尔街见闻并打印一行提示。
+- **`wallstreetcn`**（别名 `wscn`）—— 华尔街见闻宏观数据日历（普通 HTTPS，无挑战页）。
+
+用 `--calendar`（或 `tui` 子命令）可只显示日历、不启动新闻监听。列：时间、地区、事件、重要度（1–3）、实际值 / 预期值 / 前值。
+
+```bash
+adaq-news                         # 启动横幅：近 7 天日历事件，随后进入新闻监听
+adaq-news --calendar              # 仅日历，打印后退出
+adaq-news --calendar-source wscn  # 强制用华尔街见闻
+```
+
+## TUI 应用
+
+`adaq-news tui` 启动交互式终端界面（ratatui + crossterm）：
+
+- **两个标签页** —— *日历*（即上方近一周日历）与 *新闻*（左侧来源列表，右侧详情面板含翻译/分析）。
+- **多语言** —— 默认英文；按 `l` 在英文与简体中文之间切换。界面外壳（标题、标签、帮助）会本地化；新闻内容原样展示。语言切换同时会切换数据源：**英文 → 英文新闻源 + Investing.com 日历**；**中文 → 全部新闻源 + 华尔街见闻日历**（之后仍可用 `n` / `c` 覆盖）。启动语言与默认标签页可在配置中设置（`[tui]` 的 `default_language` / `default_tab`）。
+- **快捷键** —— `h` 帮助，`r` 刷新，`a`/`t`/`s` 切换分析/翻译/朗读（对应 `[general]` 配置开关），`n` 切换新闻数据源，`c` 切换财经日历数据源，`Tab`/←/→ 切换标签，`j`/`k`/↑/↓ 或 `PgUp`/`PgDn`/`g`/`G` 滚动，`Enter`/`Space` 朗读选中项，`q`/`Esc` 退出。
+
+TUI 读取与 CLI 其余部分相同的 `[calendar]` / `[run]` / `[general]` / `[tui]` 配置及 CLI 覆盖项。
 
 ## 翻译与分析（仅 CLI，库不做）
 
@@ -77,7 +108,7 @@ adaq-news --no-analysis --say-mode news   # 只播报原文（不分析）
 - 英文翻译策略：仅当分析关闭，或 `--force-translate` 开启时翻译；分析开启时默认**直接分析原文英文**（避免"为分析而翻译"）。
 - 失败兜底：翻译或分析调用失败时不中断——翻译会原样保留英文，分析会跳过（不播报分析）。
 
-> 翻译/分析只存在于 CLI（`src/translate.rs`），库 `adaq_news` 保持纯抓取层。
+> 翻译/分析只存在于 CLI（二进制私有的 `src/llm/` 模块），库 `adaq_news` 保持纯抓取层。
 
 ### 配置文件
 
@@ -93,9 +124,17 @@ force_translate = false
 output = "简体中文"          # 提示词输出语言
 
 [run]
-mode = "live"              # live / cls / em / fj / gn / yahoo / en / once
+mode = "live"              # live / cls / em / fj / gn / yahoo / en / jin10 / sina / ths / once
 backfill = 0               # 分钟
 interval = 15              # 秒
+
+[calendar]
+source = "investing"       # investing / wallstreetcn（别名 wscn）；investing 失败自动回退 wallstreetcn
+days = 7                   # 回看天数（启动横幅显示近 `days` 天）
+
+[tui]
+default_language = "en"    # en / zh —— TUI 启动语言
+default_tab = "calendar"   # calendar / news —— 启动打开的标签页
 
 [tts]
 say_mode = "analysis"      # both / news / analysis
@@ -163,6 +202,7 @@ async fn main() {
 
 ## 文档
 
+- 更新日志：[`CHANGELOG.zh-CN.md`](CHANGELOG.zh-CN.md)（English: [`CHANGELOG.md`](CHANGELOG.md)）
 - 领域术语与边界：`CONTEXT.md`
 - 架构决策（async 运行时选型等）：`docs/adr/`
 

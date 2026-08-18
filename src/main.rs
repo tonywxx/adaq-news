@@ -4,18 +4,23 @@
 //! display formatting live here so the library stays platform-agnostic.
 
 use std::path::Path;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use adaq_news::Poller;
-use adaq_news::config;
-use adaq_news::config::{RunMode, SayMode};
 use adaq_news::model::NewsItem;
 use adaq_news::sources::registry::{is_english, sources_for_mode};
+use adaq_news::{CalendarEvent, CalendarSource, Poller, RunMode};
+use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
 use clap::{Parser, Subcommand};
 use reqwest::Client;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
-mod translate;
+mod cli_config;
+mod llm;
+mod tui;
+
+use cli_config::SayMode;
 
 #[derive(Parser)]
 #[command(
@@ -85,11 +90,19 @@ struct Cli {
     #[arg(long, global = true)]
     voice: Option<String>,
 
+    /// Print the past-week economic calendar and exit (no news loop)
+    #[arg(long, global = true)]
+    calendar: bool,
+
+    /// Economic-calendar source: investing (default) or wallstreetcn
+    #[arg(long, global = true)]
+    calendar_source: Option<String>,
+
     #[command(subcommand)]
     cmd: Option<Commands>,
 }
 
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 enum Commands {
     /// Monitor all news sources (default)
     Live,
@@ -105,21 +118,34 @@ enum Commands {
     Yahoo,
     /// Both English sources (FinancialJuice + Google News)
     En,
+    /// Jin10 (金十数据) only
+    Jin10,
+    /// Sina Finance 7x24 (新浪财经 7x24) only
+    Sina,
+    /// Tonghuashun (同花顺) only
+    Ths,
+    /// Interactive TUI app (calendar + news)
+    Tui,
     /// Fetch once and exit (no loop)
     Once,
 }
 
 /// Map a CLI subcommand to its config `RunMode` (used as a CLI override).
-fn commands_to_runmode(cmd: Option<Commands>) -> Option<config::RunMode> {
+fn commands_to_runmode(cmd: Option<Commands>) -> Option<RunMode> {
     cmd.map(|c| match c {
-        Commands::Live => config::RunMode::Live,
-        Commands::Cls => config::RunMode::Cls,
-        Commands::Em => config::RunMode::Em,
-        Commands::Fj => config::RunMode::Fj,
-        Commands::Gn => config::RunMode::Gn,
-        Commands::Yahoo => config::RunMode::Yahoo,
-        Commands::En => config::RunMode::En,
-        Commands::Once => config::RunMode::Once,
+        Commands::Live => RunMode::Live,
+        Commands::Cls => RunMode::Cls,
+        Commands::Em => RunMode::Em,
+        Commands::Fj => RunMode::Fj,
+        Commands::Gn => RunMode::Gn,
+        Commands::Yahoo => RunMode::Yahoo,
+        Commands::En => RunMode::En,
+        Commands::Jin10 => RunMode::Jin10,
+        Commands::Sina => RunMode::Sina,
+        Commands::Ths => RunMode::Tonghuashun,
+        // The TUI has no RunMode; it runs the whole app in the terminal.
+        Commands::Tui => RunMode::Live,
+        Commands::Once => RunMode::Once,
     })
 }
 
@@ -156,7 +182,7 @@ async fn main() {
                 return;
             }
         }
-        if let Err(e) = config::write_default_config(&config_path) {
+        if let Err(e) = cli_config::write_default_config(&config_path) {
             eprintln!("错误：无法写入默认配置 {config_path}：{e}");
             std::process::exit(1);
         }
@@ -167,7 +193,7 @@ async fn main() {
 
     // First run: if the config file is missing, generate it with defaults.
     if !Path::new(&config_path).exists() {
-        if let Err(e) = config::write_default_config(&config_path) {
+        if let Err(e) = cli_config::write_default_config(&config_path) {
             eprintln!("错误：无法写入默认配置 {config_path}：{e}");
             std::process::exit(1);
         }
@@ -181,8 +207,8 @@ async fn main() {
 
     // Load config and resolve the full runtime configuration. CLI flags
     // override the file, which overrides the built-in defaults.
-    let cfg = config::load(Some(&config_path));
-    let overrides = config::CliOverrides {
+    let cfg = cli_config::load(Some(&config_path));
+    let overrides = cli_config::CliOverrides {
         no_speech: cli.no_speech.then_some(true),
         no_analysis: cli.no_analysis.then_some(true),
         force_translate: cli.force_translate.then_some(true),
@@ -195,81 +221,149 @@ async fn main() {
         voice: cli.voice.clone(),
         backfill: cli.backfill,
         interval: cli.interval,
-        mode: commands_to_runmode(cli.cmd),
+        mode: commands_to_runmode(cli.cmd.clone()),
+        calendar_source: cli
+            .calendar_source
+            .as_deref()
+            .and_then(CalendarSource::parse),
     };
-    let rc = config::resolve(&cfg, &overrides);
+    let rc = cli_config::resolve(&cfg, &overrides);
 
-    let no_speech = rc.no_speech;
     let interval = Duration::from_secs(rc.interval);
-    let rate = rc.rate;
-    let voice = rc.voice.clone();
     let http = Client::new();
+
+    // Interactive TUI mode: takes over the terminal with its own calendar and
+    // news views, so the startup banner and the news loop below do not run.
+    if matches!(cli.cmd, Some(Commands::Tui)) {
+        let rc_for_tui = rc.clone();
+        let config_path_for_tui = config_path.clone();
+        match tokio::task::spawn_blocking(move || tui::run(&rc_for_tui, &config_path_for_tui)).await {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => {
+                eprintln!("错误：TUI 退出异常：{e}");
+                std::process::exit(1);
+            }
+            Err(e) => {
+                eprintln!("错误：TUI 任务失败：{e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // Economic calendar: print the past week's events at startup. With
+    // `--calendar` this is the whole job (exit after); otherwise it is a
+    // non-fatal banner before the news loop.
+    let end = Utc::now();
+    let start = end - ChronoDuration::days(rc.calendar_days as i64);
+    let calendar_result = show_calendar(rc.calendar_source, start, end).await;
+    if cli.calendar {
+        if let Err(msg) = calendar_result {
+            eprintln!("错误：获取财经日历失败：{msg}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Err(msg) = calendar_result {
+        eprintln!("警告：获取财经日历失败（不影响新闻监控）：{msg}");
+    }
 
     // Register the sources for the resolved run mode. The poller owns the cursor,
     // and the registry raises each source's interval to its floor. FinancialJuice
     // sits behind Cloudflare (throttled to ~1 req/min), so its floor keeps us from
     // hammering the 429 wall even when --interval is smaller.
-    let mut poller = Poller::new().backfill(rc.backfill);
+    let mut poller = Poller::new()
+        .backfill(rc.backfill)
+        .on_error(|id, err| eprintln!("[{id}] fetch error: {err}"));
     for (source, src_interval) in sources_for_mode(rc.mode, interval) {
         poller = poller.with_source(source, src_interval);
     }
 
-    // Serialize TTS: a single worker plays announcements one at a time, so a
-    // burst of incoming news (e.g. the startup backfill) queues up and speaks
-    // sequentially instead of overlapping. `say_tx` is cloned into each item
-    // task; `main` keeps the original so it can drop it and drain on exit.
-    let (say_sender, say_receiver) = mpsc::channel::<String>(64);
-    let say_handle = if no_speech {
-        None
-    } else {
-        let worker_voice = voice.clone();
-        Some(tokio::spawn(async move {
-            say_worker(say_receiver, rate, worker_voice).await;
-        }))
-    };
-    let say_tx = if no_speech { None } else { Some(say_sender) };
-
+    // TTS is serialized by `say` itself (one background worker per process),
+    // so a burst of news queues up and speaks one at a time. `present` calls
+    // `say` directly; `say_wait` drains the queue on exit.
     match rc.mode {
         RunMode::Once => {
             for item in poller.poll_once().await {
-                present(&http, &item, &say_tx, &rc).await;
+                present(&http, &item, &rc).await;
             }
             // Let queued speech finish before exiting.
-            drop(say_tx);
-            if let Some(handle) = say_handle {
-                let _ = handle.await;
-            }
+            say_wait().await;
         }
         _ => {
             println!("Listening for live financial news… (Ctrl-C to quit)");
-            let say_tx_for_loop = say_tx.clone();
             let rc_for_loop = rc.clone();
             poller
                 .run(move |item| {
                     let http = http.clone();
-                    let say_tx = say_tx_for_loop.clone();
                     let rc = rc_for_loop.clone();
                     tokio::spawn(async move {
-                        present(&http, &item, &say_tx, &rc).await;
+                        present(&http, &item, &rc).await;
                     });
                 })
                 .await;
-            // On shutdown, drain the speech queue (in-flight tasks drop their
-            // senders once they finish, unblocking the worker).
-            drop(say_tx);
-            if let Some(handle) = say_handle {
-                let _ = handle.await;
-            }
+            // On shutdown, drain the speech queue so any queued news is spoken.
+            say_wait().await;
         }
     }
 }
 
-async fn present(
-    http: &Client,
-    item: &NewsItem,
-    say_tx: &Option<mpsc::Sender<String>>,
-    rc: &config::RuntimeConfig,
-) {
+/// Fetch and print the calendar events in `[start, end]`. The Investing→
+/// Wallstreetcn fallback is owned by [`CalendarSource::fetch_with_fallback`],
+/// so this only picks up the result and surfaces when a fallback happened.
+async fn show_calendar(
+    source: CalendarSource,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Result<(), String> {
+    match source.fetch_with_fallback(start, end).await {
+        Ok(fetch) => {
+            if fetch.fell_back {
+                eprintln!(
+                    "[calendar] Investing.com 被拦截，已回退 华尔街见闻 / blocked; fell back to Wallstreetcn."
+                );
+            }
+            print_calendar(&fetch.events, fetch.served, (end - start).num_days());
+            Ok(())
+        }
+        Err(msg) => Err(msg),
+    }
+}
+
+/// Render the fetched events as a compact per-line listing, oldest first.
+fn print_calendar(events: &[CalendarEvent], source: CalendarSource, days: i64) {
+    println!(
+        "─── 财经日历 · 近 {days} 天 · {} ───",
+        source.display_name()
+    );
+    for ev in events {
+        let t = ev.time.with_timezone(&Local);
+        let region = if ev.country.is_empty() {
+            &ev.currency
+        } else {
+            &ev.country
+        };
+        let mut line = format!(
+            "{} {} · {} {}",
+            t.format("%m-%d %H:%M"),
+            region,
+            ev.title,
+            "★".repeat(ev.importance as usize)
+        );
+        if let Some(a) = &ev.actual {
+            line.push_str(&format!(" 实际 {a}"));
+        }
+        if let Some(f) = &ev.forecast {
+            line.push_str(&format!(" 预测 {f}"));
+        }
+        if let Some(p) = &ev.previous {
+            line.push_str(&format!(" 前值 {p}"));
+        }
+        println!("{line}");
+    }
+    println!("── 共 {} 条 ──", events.len());
+}
+
+async fn present(http: &Client, item: &NewsItem, rc: &cli_config::RuntimeConfig) {
     let say_mode = rc.say_mode;
     let analyze_on = !rc.no_analysis;
     let mc = &rc.model;
@@ -283,7 +377,7 @@ async fn present(
     // --force-translate is set; with analysis on it defaults to analyzing the
     // original English (so we don't translate just to analyze the translation).
     let is_english = is_english(src);
-    let do_translate = config::should_translate(is_english, analyze_on, rc.force_translate);
+    let do_translate = cli_config::should_translate(is_english, analyze_on, rc.force_translate);
 
     // Show the original text, and for English sources append a Chinese
     // translation below it. The translation (or original for non-English
@@ -291,7 +385,7 @@ async fn present(
     let content = item.content.clone();
     let translation = if do_translate {
         Some(
-            translate::translate(http, &content, &mc.translate_backend, &mc.translate_prompt).await,
+            llm::translate(http, &content, &mc.translate_backend, &mc.translate_prompt).await,
         )
     } else {
         None
@@ -300,7 +394,7 @@ async fn present(
     // sources, original for Chinese ones). `None` => backend unavailable, skip.
     let spoke = translation.as_deref().unwrap_or(&content);
     let analysis = if analyze_on {
-        translate::analyze(http, spoke, &mc.analysis_backend, &mc.analysis_prompt).await
+        llm::analyze(http, spoke, &mc.analysis_backend, &mc.analysis_prompt).await
     } else {
         None
     };
@@ -314,11 +408,11 @@ async fn present(
     }
     println!();
 
-    // Enqueue for speech instead of speaking inline, so a burst of items plays
-    // one at a time rather than overlapping. `say_mode` picks which parts speak.
-    if let Some(tx) = say_tx {
+    // Enqueue for speech. `say` serializes internally, so a burst of items
+    // plays one at a time rather than overlapping. `say_mode` picks the parts.
+    if !rc.no_speech {
         for part in speech_parts(spoke, &analysis, say_mode) {
-            let _ = tx.send(part).await;
+            say(&part, rc.rate, &rc.voice);
         }
     }
 }
@@ -345,29 +439,131 @@ fn speech_parts(spoke: &str, analysis: &Option<String>, say_mode: SayMode) -> Ve
     }
 }
 
-/// Single-consumer worker: plays queued announcements sequentially via the
-/// macOS `say` command at `rate` words/min. Only one `say` runs at a time, so
-/// overlapping audio can't happen. Exits when every sender has been dropped.
-async fn say_worker(mut rx: mpsc::Receiver<String>, rate: u32, voice: Option<String>) {
-    while let Some(text) = rx.recv().await {
-        say(&text, rate, &voice).await;
+/// A single queued TTS request.
+struct SpeechMsg {
+    text: String,
+    rate: u32,
+    voice: Option<String>,
+}
+
+/// Process-wide speech queue. Every `say` pushes a request here; one background
+/// worker drains them and runs a single macOS `say` at a time, so a burst of
+/// news (the TUI startup, a live backlog) speaks sequentially instead of
+/// overlapping — no matter how many places call `say`. The worker is spawned
+/// lazily on first use and lives for the whole process.
+static SPEECH_TX: OnceLock<mpsc::UnboundedSender<SpeechMsg>> = OnceLock::new();
+/// Requests queued + in flight, so `say_wait` can block until the queue drains.
+static SPEECH_OUTSTANDING: OnceLock<AtomicUsize> = OnceLock::new();
+/// Wakes `say_wait` the moment the queue goes idle.
+static SPEECH_IDLE: OnceLock<Notify> = OnceLock::new();
+/// Wakes the worker to abort an in-flight `say` when `say_stop` is called.
+static SPEECH_STOP: OnceLock<Notify> = OnceLock::new();
+/// When set, the worker discards queued items instead of speaking them.
+static SPEECH_STOPPED: OnceLock<AtomicBool> = OnceLock::new();
+
+/// Lazily start the speech worker and return its sender.
+fn speech_tx() -> &'static mpsc::UnboundedSender<SpeechMsg> {
+    SPEECH_TX.get_or_init(|| {
+        let (tx, mut rx) = mpsc::unbounded_channel::<SpeechMsg>();
+        SPEECH_OUTSTANDING.get_or_init(|| AtomicUsize::new(0));
+        SPEECH_IDLE.get_or_init(Notify::new);
+        SPEECH_STOP.get_or_init(Notify::new);
+        SPEECH_STOPPED.get_or_init(|| AtomicBool::new(false));
+        // Spawn on the current tokio runtime (CLI and TUI both run one).
+        let handle = tokio::runtime::Handle::current();
+        handle.spawn(async move {
+            let stop = SPEECH_STOP.get().unwrap();
+            while let Some(msg) = rx.recv().await {
+                // Once stopped, drop queued items without speaking them.
+                if SPEECH_STOPPED.get().unwrap().load(Ordering::SeqCst) {
+                    let outstanding = SPEECH_OUTSTANDING.get().unwrap();
+                    if outstanding.fetch_sub(1, Ordering::SeqCst) == 1 {
+                        SPEECH_IDLE.get().unwrap().notify_one();
+                    }
+                    continue;
+                }
+                say_now(&msg.text, msg.rate, &msg.voice, stop).await;
+                let outstanding = SPEECH_OUTSTANDING.get().unwrap();
+                if outstanding.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    SPEECH_IDLE.get().unwrap().notify_one();
+                }
+            }
+        });
+        tx
+    })
+}
+
+/// Speak `text` via the macOS `say` command, queued so every call plays
+/// one-at-a-time (no overlapping audio regardless of call site). No-op off
+/// macOS or for empty text. Returns immediately; playback happens in the
+/// background worker. Rate/voice are per-call so each caller keeps its settings.
+pub fn say(text: &str, rate: u32, voice: &Option<String>) {
+    if text.is_empty() {
+        return;
+    }
+    SPEECH_OUTSTANDING
+        .get_or_init(|| AtomicUsize::new(0))
+        .fetch_add(1, Ordering::SeqCst);
+    let _ = speech_tx().send(SpeechMsg {
+        text: text.to_string(),
+        rate,
+        voice: voice.clone(),
+    });
+}
+
+/// Block until the speech queue is empty and any in-flight `say` has finished.
+/// Used on CLI exit so queued news is spoken before the process returns.
+pub async fn say_wait() {
+    let (Some(outstanding), Some(idle)) = (SPEECH_OUTSTANDING.get(), SPEECH_IDLE.get()) else {
+        return;
+    };
+    loop {
+        if outstanding.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        idle.notified().await;
     }
 }
 
-/// Speak `text` via the macOS `say` command at `rate` words/min. No-op (and
-/// non-fatal) off macOS.
-async fn say(text: &str, rate: u32, voice: &Option<String>) {
+/// Stop speech immediately: kill any in-flight `say` process and discard
+/// everything still queued, then wait for the worker to go idle. Used on TUI
+/// quit so leaving the app doesn't keep reading news aloud.
+pub async fn say_stop() {
+    if let Some(stopped) = SPEECH_STOPPED.get() {
+        stopped.store(true, Ordering::SeqCst);
+    }
+    // Wake the worker: kill the in-flight say and start discarding the queue.
+    if let Some(stop) = SPEECH_STOP.get() {
+        stop.notify_one();
+    }
+    say_wait().await;
+}
+
+/// Actually run the macOS `say` command at `rate` words/min. No-op (and
+/// non-fatal) off macOS. Aborts and kills the child if `stop` fires mid-speech,
+/// so callers can cut speech off (e.g. on TUI quit).
+async fn say_now(text: &str, rate: u32, voice: &Option<String>, stop: &Notify) {
     let mut cmd = tokio::process::Command::new("say");
     cmd.arg("-r").arg(rate.to_string());
     if let Some(v) = voice {
         cmd.arg("-v").arg(v);
     }
-    let _ = cmd.arg(text).status().await;
+    let mut child = match cmd.arg(text).spawn() {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    tokio::select! {
+        res = child.wait() => { let _ = res; },
+        _ = stop.notified() => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::config::SayMode;
+    use super::cli_config::SayMode;
     use super::speech_parts;
 
     #[test]

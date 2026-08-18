@@ -20,15 +20,19 @@ Requires a Rust edition 2024 toolchain (rustc 1.85+).
 ## CLI usage
 
 ```bash
-adaq-news                 # default: live monitor of all (Eastmoney + FinancialJuice + Google News), display + TTS
+adaq-news                 # default: live monitor of all (Eastmoney + Jin10 + Sina 7x24 + Tonghuashun + FinancialJuice + Google News), display + TTS
 adaq-news live            # same as above (default subcommand)
 adaq-news em              # Eastmoney only
 adaq-news fj              # FinancialJuice only (English source)
 adaq-news gn              # Google News finance search only (English, reliable backup)
 adaq-news yahoo           # Yahoo Finance only (English, best-effort, may be Cloudflare-blocked)
 adaq-news en              # both English sources (FinancialJuice + Google News)
+adaq-news jin10           # Jin10 (金十数据) Chinese flash feed only
+adaq-news sina            # Sina Finance 7x24 (新浪财经 7x24) Chinese flash feed only
+adaq-news ths             # Tonghuashun (同花顺) Chinese flash feed only
 adaq-news cls             # Cailianpress only (endpoint currently dead; skips and warns once)
 adaq-news once            # fetch once and exit (no loop)
+adaq-news tui             # launch the interactive TUI (economic calendar + news, multi-language)
 ```
 
 English sources (`financialjuice` / `google` / `yahoo`) are translated to Simplified Chinese before display/speech (see below), then spoken via `say`.
@@ -51,6 +55,8 @@ English sources (`financialjuice` / `google` / `yahoo`) are translated to Simpli
 | `--voice <VOICE>`            | macOS `say` voice, e.g. `Ting-Ting`                                          | system default                                         |
 | `--backfill <MIN>`           | Backfill window in minutes (announce items this old at startup)              | `0`                                                    |
 | `--interval <SEC>`           | Poll interval in seconds, applied to all sources                             | `15`                                                   |
+| `--calendar`                 | Print the economic-calendar window, then exit (no news monitor)              | off                                                    |
+| `--calendar-source <NAME>`   | Economic calendar source: `investing` / `wallstreetcn` (alias `wscn`)        | `investing`                                            |
 
 Examples:
 
@@ -64,7 +70,34 @@ adaq-news --rate 250                 # slower speech
 adaq-news --rate 500 --no-speech     # faster, display only
 adaq-news --backfill 30 once         # fetch the last 30 minutes of news then exit
 adaq-news --no-analysis --say-mode news   # speak the original text only (no analysis)
+adaq-news --calendar                       # print the economic-calendar window and exit
+adaq-news --calendar --calendar-source wallstreetcn   # same, forcing the Wall Street CN source
 ```
+
+## Economic calendar
+
+Every launch prints a **past-week economic-calendar** banner (past `calendar.days`, default 7). Two sources are supported:
+
+- **`investing`** (default) — Investing.com economic calendar. The endpoint sits behind Cloudflare; if it fails, the CLI **auto-falls back** to Wall Street CN and prints a one-line notice.
+- **`wallstreetcn`** (alias `wscn`) — Wall Street CN macro data calendar (plain HTTPS, no challenge page).
+
+Use `--calendar` (or the `tui` subcommand) to show the calendar without starting the news monitor. Columns: time, region, event, importance (1–3), actual / forecast / previous.
+
+```bash
+adaq-news                         # startup banner: past 7 days of calendar events, then news monitor
+adaq-news --calendar              # calendar only, then exit
+adaq-news --calendar-source wscn  # force Wall Street CN
+```
+
+## TUI app
+
+`adaq-news tui` launches an interactive terminal UI (ratatui + crossterm):
+
+- **Two tabs** — *Calendar* (same past-week feed as above) and *News* (source list on the left, detail pane on the right with translation/analysis).
+- **Multi-language** — default English; press `l` to toggle between English and Simplified Chinese. The chrome (headers, labels, help) localizes; news content is shown as-is. The language toggle also switches the data sources: **English → English news sources + Investing.com calendar**; **Chinese → all news sources + Wall Street CN calendar** (you can still override with `n` / `c`). The startup language and opening tab can be set in config (`[tui]` `default_language` / `default_tab`).
+- **Hotkeys** — `h` help, `r` refresh, `a`/`t`/`s` toggle analysis/translate/speech (mirrors the `[general]` config switches), `n` cycle the news data source, `c` cycle the calendar data source, `Tab`/←/→ switch tab, `j`/`k`/↑/↓ or `PgUp`/`PgDn`/`g`/`G` scroll, `Enter`/`Space` speak the selection, `q`/`Esc` quit.
+
+The TUI reads the same `[calendar]` / `[run]` / `[general]` config and CLI overrides as the rest of the CLI.
 
 ## Translation & analysis (CLI only, not the library)
 
@@ -77,7 +110,7 @@ English items are translated to Simplified Chinese before display/speech, and ca
 - English translation policy: translated only when analysis is off, or when `--force-translate` is set; with analysis on, the original English is analyzed directly (no "translate just to analyze").
 - Failure fallback: a failed translate/analyze call never aborts — translation keeps the original English, analysis is skipped (not spoken).
 
-> Translation/analysis live only in the CLI (`src/translate.rs`); the `adaq_news` library stays a pure fetch layer.
+> Translation/analysis live only in the CLI (binary-local `src/llm/` module); the `adaq_news` library stays a pure fetch layer.
 
 ### Configuration file
 
@@ -93,9 +126,17 @@ force_translate = false
 output = "简体中文"          # prompt output language
 
 [run]
-mode = "live"              # live / cls / em / fj / gn / yahoo / en / once
+mode = "live"              # live / cls / em / fj / gn / yahoo / en / jin10 / sina / ths / once
 backfill = 0               # minutes
 interval = 15              # seconds
+
+[calendar]
+source = "investing"       # investing / wallstreetcn (alias wscn); investing auto-falls back to wallstreetcn on failure
+days = 7                   # look-back window in days (startup banner shows the past `days`)
+
+[tui]
+default_language = "en"    # en / zh — TUI startup language
+default_tab = "calendar"   # calendar / news — which tab opens first
 
 [tts]
 say_mode = "analysis"      # both / news / analysis
@@ -154,15 +195,19 @@ Core types:
 - `NewsItem` — a normalized news item (`id` / `source` / `content` / `title` / `timestamp` / `url`).
 - `Cursor` — an opaque per-source "how far we've read" marker, owned by the `Poller`.
 - `Poller` — drives sources on an interval and yields only items newer than the cursor and inside the backfill window.
+- `CalendarSource` — economic-calendar source enum (`Investing` / `Wallstreetcn`); `CalendarSource::fetch(start, end)` fetches a single provider (sorted by time), and `CalendarSource::fetch_with_fallback(start, end)` applies the Investing→Wallstreetcn fallback and returns `CalendarFetch { events, served, fell_back }`. `Investing` auto-falls back to `Wallstreetcn` on failure.
+- `CalendarEvent` — a normalized calendar event (`time` / `country` / `currency` / `importance` 1–3 / `title` / `actual` / `forecast` / `previous` / `source`).
 
 ## Known issues
 
 - **Cailianpress (CLS) endpoint is dead**: the old `cls.cn/nodeapi/updateTelegraphList` returns an app-level 404 as of 2026 (API redone, seems to need signed requests). `sources/cailianpress.rs` stays in the code and the `cls` subcommand still works, ready to be wired back once the endpoint is fixed. Default `live` runs Eastmoney only.
 - **English-source selection & TLS**: with `reqwest`'s default **native-tls (macOS Secure Transport)**, FinancialJuice and Google News work, but Yahoo (Cloudflare) returns a challenge page and CNBC (Akamai) stalls the handshake; rustls flips this around. So native-tls is fixed, and the English set is **FinancialJuice + Google News** (Google News as Yahoo's reliable backup); Yahoo remains a best-effort subcommand only.
 - **FinancialJuice may be rate-limited**: FJ has anti-scraping; rapid requests temporarily return a challenge page (no items fetched, warned once). Normal polling (default 15s) is unaffected; wait a bit after heavy testing.
+- **Investing.com calendar sits behind Cloudflare**: the calendar endpoint occasionally returns a challenge page. The CLI's compiled `reqwest` TLS fingerprint usually passes where `curl` is blocked, but when it fails the calendar **auto-falls back** to Wall Street CN and prints a one-line notice (no crash). `wallstreetcn` is the reliable fallback source.
 
 ## Docs
 
+- Changelog: [`CHANGELOG.md`](CHANGELOG.md) (中文: [`CHANGELOG.zh-CN.md`](CHANGELOG.zh-CN.md))
 - Domain terms & boundaries: `CONTEXT.md`
 - Architecture decisions (async runtime, etc.): `docs/adr/`
 

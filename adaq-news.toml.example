@@ -111,6 +111,39 @@ model = "llama-3.1-instruct"      # 改为你实际加载的模型 id / set to y
 [language]
 output = "中文"
 
+# ---- 财经日历 / Economic calendar ----
+[calendar]
+# 财经日历来源 / Calendar source
+#   investing     Investing.com 经济日历（默认；接口带 Cloudflare 防护，命令行下失败会自动回退 wallstreetcn）
+#                 Investing.com economic calendar (default; Cloudflare-guarded, falls back to wallstreetcn when blocked)
+#   wallstreetcn  华尔街见闻财经日历 / Wallstreetcn calendar
+source = "investing"
+
+# 每次启动时显示的近 N 天事件 / Show events from the last N days at startup
+days = 7
+
+# ---- 交互式终端界面 / Interactive TUI (`adaq-news tui`) ----
+[tui]
+# TUI 启动语言 / TUI startup language
+#   en   英文（默认）/ English (default)
+#   zh   简体中文 / Simplified Chinese
+default_language = "en"
+
+# TUI 启动后默认打开的标签页 / Which tab opens when the TUI starts
+#   home       首页仪表盘（默认）/ Home dashboard (default)
+#   news       新闻 / News
+#   calendar   财经日历 / Calendar
+default_tab = "home"
+
+# 由 TUI 内按 f 选择数据源后自动保存（无需手动填写）。
+# TUI data sources, auto-saved after pressing `f` in the app (no need to edit by hand).
+#   news_sources   启用的新闻源 id 列表（按此顺序）；留空/省略则按启动语言取默认值。
+#                  List of enabled news source ids (in this order); empty/omitted => language default.
+#   calendar_source 财经日历来源：investing（默认）或 wallstreetcn
+#                  Calendar source: investing (default) or wallstreetcn
+# news_sources = ["cailianpress", "eastmoney", "financialjuice", "google", "wallstreetcn"]
+# calendar_source = "investing"
+
 # ---- 提示语模板 / Prompt templates ----
 # {text} 会被替换为新闻正文 / {text} is replaced with the news body.
 # {language} 会被替换为上面的输出语言 / {language} is replaced with the output language above.

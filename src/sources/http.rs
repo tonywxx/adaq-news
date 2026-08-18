@@ -14,6 +14,18 @@ use crate::error::NewsError;
 pub const CHROME_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
      (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 
+/// A `reqwest::Client` configured like the poller's used to be: a UA and a
+/// request timeout, shared across sources. Sources own one of these so the
+/// transport stays out of the [`NewsSource`](crate::source::NewsSource)
+/// interface.
+pub fn shared_client() -> Client {
+    Client::builder()
+        .user_agent("adaq-news/0.1")
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .expect("reqwest client builds")
+}
+
 /// GET `url`, attaching the common UA plus any caller-supplied `referer`/`accept`.
 /// Returns the raw status, headers, and body so each source can apply its own
 /// upstream policy. The `reqwest::Error` → `NewsError::Http` mapping (with the

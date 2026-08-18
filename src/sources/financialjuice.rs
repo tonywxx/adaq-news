@@ -6,8 +6,11 @@
 //!
 //! Cloudflare throttles this feed to roughly one request per minute per IP, so
 //! a 429 is the common case rather than an exception. [`fetch_with_retry`]
-//! therefore retries a few times, backing off by the server's `Retry-After`
-//! hint, before surfacing the error to the poller (which then backs off too).
+//! retries a few times, backing off by the server's `Retry-After` hint, before
+//! surfacing the error; when the feed stays throttled we fall back to the X
+//! guest-page adapter ([`XFinancialJuice`]) so the stream doesn't go silent.
+//! The fallback is a plain [`NewsSource`] swapped at the seam, not a
+//! cross-module call.
 
 use std::future::Future;
 use std::time::Duration;
@@ -18,9 +21,29 @@ use reqwest::Client;
 use crate::error::NewsError;
 use crate::model::{Cursor, FetchResult};
 use crate::source::NewsSource;
+use crate::sources::http::shared_client;
 use crate::sources::rss;
+use crate::sources::x_financialjuice::XFinancialJuice;
 
-pub struct FinancialJuice;
+pub struct FinancialJuice {
+    client: Client,
+    fallback: Box<dyn NewsSource>,
+}
+
+impl FinancialJuice {
+    pub fn new() -> Self {
+        Self {
+            client: shared_client(),
+            fallback: Box::new(XFinancialJuice::new()),
+        }
+    }
+}
+
+impl Default for FinancialJuice {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 const ENDPOINT: &str = "https://www.financialjuice.com/feed.ashx?xy=rss";
 const REFERRER: &str = "https://www.financialjuice.com/home";
@@ -41,27 +64,39 @@ impl NewsSource for FinancialJuice {
         "FinancialJuice"
     }
 
-    async fn fetch(&self, client: &Client, since: &Cursor) -> Result<FetchResult, NewsError> {
-        match fetch_with_retry(|| rss::fetch_rss(client, ENDPOINT, REFERRER, self.id(), since))
-            .await
-        {
-            Ok(fr) => Ok(fr),
-            // RSS feed is Cloudflare-throttled: fall back to the account's public
-            // X posts so the news stream doesn't go silent.
-            Err(NewsError::RateLimited(_)) => {
-                eprintln!("[financialjuice] feed throttled; falling back to x.com/financialjuice");
-                crate::sources::x_financialjuice::fetch(client, since).await
-            }
-            Err(e) => Err(e),
-        }
+    async fn fetch(&self, since: &Cursor) -> Result<FetchResult, NewsError> {
+        let client = &self.client;
+        let primary = || rss::fetch_rss(client, ENDPOINT, REFERRER, self.id(), since);
+        fetch_with_fallback(primary, self.fallback.as_ref(), since).await
+    }
+}
+
+/// Fetch via `primary` (retrying rate-limits), then fall back to `fallback` if
+/// the feed is still throttled. Any other error is surfaced immediately.
+/// Extracted from [`FinancialJuice::fetch`] so both the retry policy and the
+/// fallback decision can be unit-tested without a live network.
+async fn fetch_with_fallback<F, Fut>(
+    primary: F,
+    fallback: &dyn NewsSource,
+    since: &Cursor,
+) -> Result<FetchResult, NewsError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<FetchResult, NewsError>>,
+{
+    match fetch_with_retry(primary).await {
+        Ok(fr) => Ok(fr),
+        // RSS feed stayed Cloudflare-throttled: fall back to the account's
+        // public X posts so the news stream doesn't go silent.
+        Err(NewsError::RateLimited(_)) => fallback.fetch(since).await,
+        Err(e) => Err(e),
     }
 }
 
 /// Fetch via `fetch_fn`, retrying up to [`MAX_RETRIES`] times when the upstream
 /// returns [`NewsError::RateLimited`]. Between attempts we back off by the
 /// server's `Retry-After` hint, or [`RETRY_FLOOR`] when it is absent. Any other
-/// error is surfaced immediately. Extracted from [`FinancialJuice::fetch`] so the
-/// retry policy can be unit-tested without a live network.
+/// error is surfaced immediately.
 async fn fetch_with_retry<F, Fut>(mut fetch_fn: F) -> Result<FetchResult, NewsError>
 where
     F: FnMut() -> Fut,
@@ -76,9 +111,6 @@ where
             Err(NewsError::RateLimited(after)) if attempt < MAX_RETRIES => {
                 let wait = after.map(Duration::from_secs).unwrap_or(RETRY_FLOOR);
                 attempt += 1;
-                eprintln!(
-                    "[financialjuice] rate limited (attempt {attempt}/{MAX_RETRIES}), retrying in {wait:?}"
-                );
                 tokio::time::sleep(wait).await;
             }
             Err(e) => return Err(e),
@@ -166,5 +198,59 @@ mod tests {
         .await;
         assert!(matches!(res, Err(NewsError::UpstreamStatus(500))));
         assert_eq!(calls.get(), 1, "non rate-limit errors must not be retried");
+    }
+
+    #[tokio::test]
+    async fn throttled_feed_falls_back_through_seam() {
+        // Primary always rate-limited (so retries exhaust), fallback is a mock
+        // NewsSource — proves the fallback is reached through the trait seam.
+        let fallback = MockFallback;
+        let res = fetch_with_fallback(
+            || async { Err(NewsError::RateLimited(Some(0))) },
+            &fallback,
+            &String::new(),
+        )
+        .await;
+        assert!(res.is_ok());
+        assert_eq!(res.unwrap().items[0].content, "fallback item");
+    }
+
+    #[tokio::test]
+    async fn non_rate_limit_error_does_not_fall_back() {
+        let fallback = MockFallback;
+        let res = fetch_with_fallback(
+            || async { Err(NewsError::UpstreamStatus(500)) },
+            &fallback,
+            &String::new(),
+        )
+        .await;
+        assert!(matches!(res, Err(NewsError::UpstreamStatus(500))));
+    }
+
+    /// A fallback that returns a fixed item, used to prove the fallback adapter
+    /// is reached through the trait seam.
+    struct MockFallback;
+
+    #[async_trait]
+    impl NewsSource for MockFallback {
+        fn id(&self) -> &'static str {
+            "mock-fallback"
+        }
+        fn display_name(&self) -> &'static str {
+            "MockFallback"
+        }
+        async fn fetch(&self, _since: &Cursor) -> Result<FetchResult, NewsError> {
+            Ok(FetchResult {
+                items: vec![NewsItem {
+                    id: "fb".into(),
+                    source: "financialjuice",
+                    content: "fallback item".into(),
+                    title: None,
+                    timestamp: None,
+                    url: None,
+                }],
+                next_cursor: "fb".into(),
+            })
+        }
     }
 }

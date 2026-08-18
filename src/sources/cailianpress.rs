@@ -14,13 +14,51 @@ use reqwest::Client;
 
 use crate::error::NewsError;
 use crate::model::{Cursor, FetchResult, NewsItem};
-use crate::scrub;
+use crate::scrub::{self, ScrubSpec};
 use crate::source::NewsSource;
 use crate::sources::dedup::keep_newer;
-use crate::sources::http::{CHROME_UA, get_text};
+use crate::sources::http::{CHROME_UA, get_text, shared_client};
 use crate::util::looks_like_json;
 
-pub struct Cailianpress;
+pub struct Cailianpress {
+    client: Client,
+    endpoint: String,
+}
+
+/// How to clean Cailianpress raw text: drop the `财联社M月D日电，` dateline and
+/// any `【…】` blocks.
+const SCRUB: ScrubSpec = ScrubSpec {
+    dateline: Some(("财联社", "电，")),
+    html: false,
+    brackets: true,
+    trailing_full_paren: false,
+    trailing_ascii_paren: false,
+};
+
+impl Cailianpress {
+    pub fn new() -> Self {
+        Self {
+            client: shared_client(),
+            endpoint: ENDPOINT.to_string(),
+        }
+    }
+
+    /// Point the source at a different endpoint (used by tests to hit a local
+    /// mock server).
+    #[cfg(test)]
+    fn with_endpoint(endpoint: String) -> Self {
+        Self {
+            client: shared_client(),
+            endpoint,
+        }
+    }
+}
+
+impl Default for Cailianpress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 const ENDPOINT: &str = "https://www.cls.cn/nodeapi/updateTelegraphList?app=CailianpressWeb&category=\
 &hasFirstVipArticle=1&os=web&rn=20&subscribedColumnIds=&sv=7.7.5&";
@@ -35,7 +73,7 @@ impl NewsSource for Cailianpress {
         "财联社"
     }
 
-    async fn fetch(&self, client: &Client, since: &Cursor) -> Result<FetchResult, NewsError> {
+    async fn fetch(&self, since: &Cursor) -> Result<FetchResult, NewsError> {
         // Empty cursor → "most recent available" → use now as the lower bound so we
         // only ever see items strictly newer than startup.
         let sent = if since.is_empty() {
@@ -45,12 +83,12 @@ impl NewsSource for Cailianpress {
                 .parse::<i64>()
                 .unwrap_or_else(|_| Utc::now().timestamp())
         };
-        let url = format!("{ENDPOINT}lastTime={sent}");
+        let url = format!("{}lastTime={sent}", self.endpoint);
 
         // Cailianpress wants a browser UA plus referer/accept json so it answers
         // with JSON rather than a WAF page.
         let (_status, _headers, body) = get_text(
-            client,
+            &self.client,
             &url,
             "cailianpress",
             CHROME_UA,
@@ -82,7 +120,7 @@ impl NewsSource for Cailianpress {
                     Some(s) if !s.is_empty() => s,
                     _ => continue,
                 };
-                let content = scrub_cls(raw);
+                let content = scrub::apply(&SCRUB, raw);
                 all.push(NewsItem {
                     id: ctime.to_string(),
                     source: self.id(),
@@ -101,9 +139,55 @@ impl NewsSource for Cailianpress {
     }
 }
 
-/// Apply Cailianpress-specific cleanup: drop the `财联社M月D日电，` dateline and any
-/// `【…】` blocks.
-fn scrub_cls(raw: &str) -> String {
-    let s = scrub::strip_dateline(raw, "财联社", "日电，");
-    scrub::strip_brackets(&s)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use httptest::{Expectation, Server, matchers::*, responders::*};
+
+    const BODY: &str = r#"{"data":{"update_num":2,"roll_data":[
+        {"ctime":1787202060,"content":"财联社8月17日电，央行今日开展逆回购操作。"},
+        {"ctime":0,"content":"no timestamp, dropped"},
+        {"ctime":1787202061,"content":"【快讯】美债收益率下行"}
+    ]}}"#;
+
+    fn source(server: &Server) -> Cailianpress {
+        Cailianpress::with_endpoint(server.url_str("/telegraph?"))
+    }
+
+    #[tokio::test]
+    async fn parses_and_dedups_by_ctime() {
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(any())
+                .times(1..)
+                .respond_with(status_code(200).body(BODY.to_string())),
+        );
+        let src = source(&server);
+
+        // Empty cursor → lower bound = now; both items are in the future
+        // relative to real "now" in 2026-08-17? No: ctime 1787202060 is
+        // 2026-08-17T07:41:00Z. Use an explicit cursor far in the past instead.
+        let fr = src.fetch(&"0".to_string()).await.expect("fetch succeeds");
+        assert_eq!(fr.items.len(), 2, "no-timestamp item must be dropped");
+        assert_eq!(fr.items[0].content, "央行今日开展逆回购操作。");
+        assert_eq!(fr.items[1].content, "美债收益率下行");
+        assert_eq!(fr.next_cursor, "1787202061");
+    }
+
+    #[tokio::test]
+    async fn waf_block_page_is_unparseable() {
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(any())
+                .times(1)
+                .respond_with(status_code(200).body("<html>challenge</html>".to_string())),
+        );
+        let src = source(&server);
+
+        let err = src
+            .fetch(&String::new())
+            .await
+            .expect_err("HTML must error");
+        assert!(matches!(err, NewsError::UnparseableBody), "got {err:?}");
+    }
 }

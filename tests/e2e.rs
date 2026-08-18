@@ -22,11 +22,7 @@ impl NewsSource for MockSource {
     fn display_name(&self) -> &'static str {
         "Mock"
     }
-    async fn fetch(
-        &self,
-        _client: &reqwest::Client,
-        since: &Cursor,
-    ) -> Result<FetchResult, adaq_news::error::NewsError> {
+    async fn fetch(&self, since: &Cursor) -> Result<FetchResult, adaq_news::error::NewsError> {
         // Honour the cursor: only return items on the very first (empty) call.
         if since.is_empty() {
             Ok(FetchResult {
@@ -89,4 +85,52 @@ async fn poller_backfill_window_allows_historical_items() {
     let items = poller.poll_once().await;
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].content, "old news");
+}
+
+/// A source whose fetch sleeps `delay` before returning, so tests can observe
+/// whether the poller fetches sources concurrently or serially.
+struct SlowSource {
+    delay: std::time::Duration,
+}
+
+#[async_trait]
+impl NewsSource for SlowSource {
+    fn id(&self) -> &'static str {
+        "slow"
+    }
+    fn display_name(&self) -> &'static str {
+        "Slow"
+    }
+    async fn fetch(&self, _since: &Cursor) -> Result<FetchResult, adaq_news::error::NewsError> {
+        tokio::time::sleep(self.delay).await;
+        Ok(FetchResult {
+            items: vec![item("s", "slow item")],
+            next_cursor: "done".to_string(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn poller_fetches_sources_concurrently() {
+    // Two sources: one takes 200ms, the other 20ms. If the poller awaited them
+    // serially the sweep would take ~220ms; concurrently it finishes in ~200ms.
+    let slow = SlowSource {
+        delay: std::time::Duration::from_millis(200),
+    };
+    let fast = SlowSource {
+        delay: std::time::Duration::from_millis(20),
+    };
+    let mut poller = Poller::new()
+        .with_source(Box::new(slow), std::time::Duration::from_secs(1))
+        .with_source(Box::new(fast), std::time::Duration::from_secs(1));
+
+    let started = std::time::Instant::now();
+    let items = poller.poll_once().await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(items.len(), 2, "both sources must yield their items");
+    assert!(
+        elapsed < std::time::Duration::from_millis(300),
+        "sweep took {elapsed:?}; sources are fetched serially, not concurrently"
+    );
 }

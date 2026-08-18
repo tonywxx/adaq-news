@@ -1,6 +1,6 @@
 //! Small shared helpers.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 
 /// Cheap guard against upstream WAF/anti-bot pages that return HTML instead of
 /// JSON. A full `serde_json::from_str` would also reject them, but this avoids
@@ -22,4 +22,17 @@ pub fn parse_rfc2822(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .ok()
         .map(|d| d.with_timezone(&Utc))
+}
+
+/// Parse a Beijing-time timestamp (`YYYY-MM-DD HH:MM:SS`, no timezone suffix, as
+/// served by the Chinese financial flash feeds) into UTC.
+pub fn parse_beijing_time(s: &str) -> Option<DateTime<Utc>> {
+    let naive = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").ok()?;
+    let beijing = FixedOffset::east_opt(8 * 3600)?;
+    Some(
+        beijing
+            .from_local_datetime(&naive)
+            .single()?
+            .with_timezone(&Utc),
+    )
 }
