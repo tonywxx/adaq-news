@@ -299,7 +299,14 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, i18n: &I18n) {
     // Left: refreshing / paused / error / fallback feedback.
     let mut parts: Vec<String> = Vec::new();
     if app.refreshing {
-        parts.push(i18n.refreshing.to_string());
+        // Show the per-source progress ("获取 X 数据…") if a source is in
+        // flight, else the generic refreshing label.
+        parts.push(
+            app.status
+                .as_deref()
+                .unwrap_or(i18n.refreshing)
+                .to_string(),
+        );
     } else if !app.live_on {
         parts.push(i18n.lbl_paused.to_string());
     }

@@ -410,7 +410,15 @@ async fn present(http: &Client, item: &NewsItem, rc: &cli_config::RuntimeConfig)
     // Enqueue for speech. `say` serializes internally, so a burst of items
     // plays one at a time rather than overlapping. `say_mode` picks the parts.
     if !rc.no_speech {
-        for part in speech_parts(spoke, &analysis, say_mode) {
+        // When analysis is absent (disabled or backend unavailable) there is
+        // nothing to read under `Analysis`/`Both`, so fall back to the news
+        // content instead of going silent.
+        let parts = if analysis.is_none() {
+            vec![spoke.to_string()]
+        } else {
+            speech_parts(spoke, &analysis, say_mode)
+        };
+        for part in parts {
             say(&part, rc.rate, &rc.voice);
         }
     }

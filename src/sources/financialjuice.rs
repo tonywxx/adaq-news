@@ -51,8 +51,10 @@ const REFERRER: &str = "https://www.financialjuice.com/home";
 /// How many times to retry a 429 before giving up (the poller also backs off).
 const MAX_RETRIES: u32 = 3;
 /// Floor for the backoff when the server omits `Retry-After`. Cloudflare's
-/// throttle is ~60s, so retrying faster just re-hits the wall.
-const RETRY_FLOOR: Duration = Duration::from_secs(30);
+/// throttle is ~60s, so retrying is mostly futile — keep the wait short so a
+/// throttled feed falls back to the X adapter within a few seconds instead of
+/// blocking the whole refresh for ~90s (the old 30s floor × 3 retries).
+const RETRY_FLOOR: Duration = Duration::from_secs(3);
 
 #[async_trait]
 impl NewsSource for FinancialJuice {

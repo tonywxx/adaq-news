@@ -95,6 +95,12 @@ pub struct I18n {
     pub loading: &'static str,
     // Status / messages.
     pub refreshing: &'static str,
+    /// Progress template shown in the status bar while a refresh is in flight.
+    /// The `{}` is replaced with the data source's display name, e.g.
+    /// "获取 FinancialJuice 数据…" / "Fetching FinancialJuice data…".
+    pub fetching_source: &'static str,
+    /// Shown in the status bar while the calendar is being fetched.
+    pub fetching_calendar: &'static str,
     pub no_news: &'static str,
     pub no_calendar: &'static str,
     pub news_error_prefix: &'static str,
@@ -151,6 +157,8 @@ pub fn for_lang(lang: Lang) -> I18n {
             detail_analysis: "Analysis",
             loading: "…",
             refreshing: "Refreshing…",
+            fetching_source: "Fetching {} data…",
+            fetching_calendar: "Fetching calendar data…",
             no_news: "No news items.",
             no_calendar: "No calendar events.",
             news_error_prefix: "News fetch error:",
@@ -211,6 +219,8 @@ pub fn for_lang(lang: Lang) -> I18n {
             detail_analysis: "分析",
             loading: "加载中…",
             refreshing: "刷新中…",
+            fetching_source: "获取 {} 数据…",
+            fetching_calendar: "获取日历数据…",
             no_news: "暂无新闻。",
             no_calendar: "暂无日历事件。",
             news_error_prefix: "新闻获取失败：",
@@ -321,6 +331,8 @@ mod tests {
             assert!(!s.detail_analysis.is_empty());
             assert!(!s.loading.is_empty());
             assert!(!s.refreshing.is_empty());
+            assert!(!s.fetching_source.is_empty());
+            assert!(!s.fetching_calendar.is_empty());
             assert!(!s.no_news.is_empty());
             assert!(!s.no_calendar.is_empty());
             assert!(!s.news_error_prefix.is_empty());

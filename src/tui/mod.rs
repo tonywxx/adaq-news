@@ -68,6 +68,10 @@ enum UiEvent {
     },
     /// A full data refresh (news + calendar) finished.
     Refreshed(RefreshResult),
+    /// Progress while a refresh is in flight: which data source is currently
+    /// being fetched (e.g. "获取 FinancialJuice 数据…"). Replaces the generic
+    /// "Refreshing…" so the user can see where a slow refresh is stuck.
+    Status(String),
     /// The LLM health check finished. `available=false` means the configured
     /// model is unusable, so analysis was disabled and a notice was shown.
     LlmCheck { available: bool },
@@ -180,6 +184,10 @@ struct App {
     cal_served: CalendarSource,
     calendar_error: Option<String>,
     refreshing: bool,
+    /// Per-source progress shown in the status bar while a refresh is in flight
+    /// (e.g. "获取 FinancialJuice 数据…"). `None` = show the generic
+    /// "Refreshing…".
+    status: Option<String>,
     /// When the last auto/manual refresh was kicked off (drives Live mode).
     last_refresh: Instant,
     detail: Detail,
@@ -267,6 +275,7 @@ impl App {
             cal_served: calendar_source,
             calendar_error: None,
             refreshing: true,
+            status: None,
             last_refresh: Instant::now(),
             detail: Detail::default(),
             msg: None,
@@ -304,14 +313,16 @@ impl App {
     /// a `UiEvent::Refreshed`; the draw loop keeps rendering meanwhile.
     fn refresh(&mut self) {
         self.refreshing = true;
+        self.status = None;
         self.last_refresh = Instant::now();
         let tx = self.tx.clone();
+        let i18n = self.i18n();
         let ids = self.news_sources.clone();
         let interval = self.rc.interval;
         let cal_src = self.calendar_source;
         let days = self.rc.calendar_days;
         self.spawn(async move {
-            let result = fetch_all(&ids, interval, cal_src, days).await;
+            let result = fetch_all(&ids, interval, cal_src, days, i18n, tx.clone()).await;
             let _ = tx.send(UiEvent::Refreshed(result));
         });
     }
@@ -377,6 +388,14 @@ impl App {
             loading_analysis: do_analysis,
         };
         if !do_translate && !do_analysis {
+            // No LLM work to run, but still signal the detail is ready so the
+            // auto-read fires with the plain news content. Reading the news is
+            // independent of analysis being enabled.
+            let _ = self.tx.send(UiEvent::DetailReady {
+                item_id: item.id.clone(),
+                translation: None,
+                analysis: None,
+            });
             return;
         }
         let tx = self.tx.clone();
@@ -480,6 +499,14 @@ impl App {
     /// Apply a background result. Only stale detail results are dropped.
     fn apply_ui_event(&mut self, ev: UiEvent) {
         match ev {
+            UiEvent::Status(s) => {
+                // Reflect "获取 X 数据…" progress in the status bar. Only shown
+                // while a refresh is actually in flight; stale events after the
+                // refresh finished are ignored.
+                if self.refreshing {
+                    self.status = Some(s);
+                }
+            }
             UiEvent::DetailReady {
                 item_id,
                 translation,
@@ -549,6 +576,7 @@ impl App {
                     self.msg = Some(self.i18n().fallback_notice.to_string());
                 }
                 self.refreshing = false;
+                self.status = None;
                 // Load the detail for whatever is now selected (initial =
                 // latest news) so translation/analysis populate automatically.
                 if let Some(id) = self
@@ -879,18 +907,28 @@ impl App {
 }
 
 /// Fetch a fresh news + calendar snapshot. Runs inside a background task.
+/// `tx` is used to stream per-source progress (`UiEvent::Status`) so the UI can
+/// show e.g. "获取 FinancialJuice 数据…" while the slow source is in flight.
 async fn fetch_all(
     ids: &[&str],
     interval: u64,
     cal_src: CalendarSource,
     days: u64,
+    i18n: I18n,
+    tx: mpsc::Sender<UiEvent>,
 ) -> RefreshResult {
     // News: one concurrent sweep over the selected sources, capped at 24h back.
     let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let errors_cb = errors.clone();
-    let mut poller = Poller::new().backfill(BACKFILL_MIN).on_error(move |id, e| {
-        errors_cb.lock().unwrap().push(format!("[{id}] {e}"));
-    });
+    let status_tx = tx.clone();
+    let mut poller = Poller::new()
+        .backfill(BACKFILL_MIN)
+        .on_error(move |id, e| {
+            errors_cb.lock().unwrap().push(format!("[{id}] {e}"));
+        })
+        .on_progress(move |name| {
+            let _ = status_tx.send(UiEvent::Status(i18n.fetching_source.replace("{}", name)));
+        });
     for (source, src_interval) in sources_for_ids(ids, Duration::from_secs(interval)) {
         poller = poller.with_source(source, src_interval);
     }
@@ -903,6 +941,7 @@ async fn fetch_all(
 
     // Calendar: past-week window. The Investing→Wallstreetcn fallback lives in
     // `CalendarSource::fetch_with_fallback`, so the TUI just consumes the result.
+    let _ = tx.send(UiEvent::Status(i18n.fetching_calendar.to_string()));
     let end = Utc::now();
     let start = end - ChronoDuration::days(days as i64);
     let (calendar, cal_served, calendar_error, fell_back) =

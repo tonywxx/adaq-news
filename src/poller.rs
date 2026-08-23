@@ -27,6 +27,10 @@ struct Entry {
 /// A per-source fetch-error observer, invoked at most once per source.
 type ErrorObserver = dyn Fn(&'static str, &NewsError) + Send + Sync;
 
+/// A per-source progress observer, invoked right before each source is fetched
+/// so the UI can show which source is currently being pulled.
+type ProgressObserver = dyn Fn(&'static str) + Send + Sync;
+
 /// Drives news sources on a schedule.
 ///
 /// The poller owns the per-source cursor, so callers do not need to track
@@ -38,6 +42,9 @@ pub struct Poller {
     /// Called once per source on the first fetch error (so the caller decides
     /// whether — and how — to surface it; the library never prints).
     on_error: Option<Box<ErrorObserver>>,
+    /// Called right before each source is fetched, with the source's display
+    /// name, so the caller can surface progress (e.g. "获取 X 数据…").
+    on_progress: Option<Arc<ProgressObserver>>,
 }
 
 impl Poller {
@@ -47,6 +54,7 @@ impl Poller {
             entries: Vec::new(),
             start_time: Utc::now(),
             on_error: None,
+            on_progress: None,
         }
     }
 
@@ -57,6 +65,16 @@ impl Poller {
         handler: impl Fn(&'static str, &NewsError) + Send + Sync + 'static,
     ) -> Self {
         self.on_error = Some(Box::new(handler));
+        self
+    }
+
+    /// Invoke `handler` with each source's display name right before it is
+    /// fetched (called once per source per sweep). Default: silent.
+    pub fn on_progress(
+        mut self,
+        handler: impl Fn(&'static str) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_progress = Some(Arc::new(handler));
         self
     }
 
@@ -135,7 +153,11 @@ impl Poller {
     ) -> impl futures::Future<Output = (usize, Result<FetchResult, NewsError>)> + Send + use<> {
         let since = self.entries[i].cursor.clone();
         let source = Arc::clone(&self.entries[i].source);
+        let on_progress = self.on_progress.clone();
         async move {
+            if let Some(cb) = &on_progress {
+                cb(source.display_name());
+            }
             let result = source.fetch(&since).await;
             (i, result)
         }
