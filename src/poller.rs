@@ -70,10 +70,7 @@ impl Poller {
 
     /// Invoke `handler` with each source's display name right before it is
     /// fetched (called once per source per sweep). Default: silent.
-    pub fn on_progress(
-        mut self,
-        handler: impl Fn(&'static str) + Send + Sync + 'static,
-    ) -> Self {
+    pub fn on_progress(mut self, handler: impl Fn(&'static str) + Send + Sync + 'static) -> Self {
         self.on_progress = Some(Arc::new(handler));
         self
     }
