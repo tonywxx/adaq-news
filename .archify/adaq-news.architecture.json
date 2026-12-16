@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "adaq-news — Runtime Architecture",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/tonywxx/adaq-news.git",
+      "revision": "6bb5855011cf662a4ae148c29f71735b45a80e26"
+    },
+    "views": [
+      {
+        "id": "live-path",
+        "label": "实时新闻主路径 (Live CLI)",
+        "focus": ["configresolver", "registry", "poller", "sources", "scrub", "live", "enrich", "llm", "tts", "newsproviders", "llmapi", "saysys"],
+        "note": "Live CLI 主路径：配置解析 → 轮询驱动 → 并发抓取 → 清洗 → 富化(翻译/分析) → macOS 朗读。"
+      },
+      {
+        "id": "tui-path",
+        "label": "交互式 TUI 路径",
+        "focus": ["tui", "poller", "sources", "scrub", "enrich", "llm", "calendar", "calproviders"],
+        "note": "TUI 复用同一套 Poller / Enrichment / Calendar，是 CLI 的另一种表现层，不引入新的抓取逻辑。"
+      }
+    ]
+  },
+  "components": [
+    { "id": "configresolver", "type": "backend", "label": "Config Resolver", "sublabel": "cli_config", "pos": [40, 300], "size": [150, 64], "sources": [{ "path": "src/main.rs", "line": 211, "label": "cli_config::load + resolve" }] },
+    { "id": "registry", "type": "backend", "label": "Source Registry", "sublabel": "RunMode map", "pos": [216, 300], "size": [150, 64], "tag": "ids_for_mode", "sources": [{ "path": "src/sources/registry.rs", "line": 261, "label": "sources_for_mode()" }] },
+    { "id": "poller", "type": "backend", "label": "Poller", "sublabel": "scheduling", "pos": [392, 300], "size": [150, 64], "tag": "concurrent fetch", "sources": [{ "path": "src/poller.rs", "line": 113, "label": "Poller::run()" }] },
+    { "id": "sources", "type": "backend", "label": "News Sources", "sublabel": "8 providers", "pos": [568, 300], "size": [170, 64], "tag": "NewsSource trait", "sources": [{ "path": "src/source.rs", "line": 17, "label": "trait NewsSource" }] },
+    { "id": "scrub", "type": "backend", "label": "Scrub / Normalize", "sublabel": "normalize", "pos": [764, 300], "size": [150, 64], "tag": "HTML / RSS", "sources": [{ "path": "src/scrub.rs", "line": 1, "label": "scrub module" }] },
+    { "id": "tui", "type": "frontend", "label": "Interactive TUI", "sublabel": "ratatui", "pos": [216, 130], "size": [150, 64], "tag": "calendar + news tabs", "sources": [{ "path": "src/tui/mod.rs", "line": 1, "label": "tui::run()" }] },
+    { "id": "calendar", "type": "backend", "label": "Economic Calendar", "sublabel": "Investing→WSFC", "pos": [40, 434], "size": [165, 64], "tag": "fallback", "sources": [{ "path": "src/calendar/mod.rs", "line": 1, "label": "CalendarSource" }] },
+    { "id": "live", "type": "frontend", "label": "Live CLI Loop", "sublabel": "print + TTS", "pos": [764, 434], "size": [150, 64], "tag": "present()", "sources": [{ "path": "src/main.rs", "line": 366, "label": "present()" }] },
+    { "id": "enrich", "type": "backend", "label": "Enrichment", "sublabel": "translate/analyze", "pos": [940, 434], "size": [170, 64], "sources": [{ "path": "src/main.rs", "line": 387, "label": "enrichment::enrich()" }] },
+    { "id": "llm", "type": "backend", "label": "LLM Boundary", "sublabel": "OpenAI+Anthropic", "pos": [940, 554], "size": [170, 64], "tag": "Ollama/LM Studio", "sources": [{ "path": "src/llm/mod.rs", "line": 111, "label": "generate()" }] },
+    { "id": "tts", "type": "backend", "label": "TTS Worker", "sublabel": "say queue", "pos": [950, 665], "size": [150, 64], "tag": "serialized", "sources": [{ "path": "src/main.rs", "line": 461, "label": "speech_tx()" }] },
+    { "id": "newsproviders", "type": "external", "label": "News Providers", "sublabel": "8 news feeds", "pos": [558, 110], "size": [170, 64] },
+    { "id": "llmapi", "type": "external", "label": "LLM Backends", "sublabel": "LLM APIs", "pos": [1150, 554], "size": [170, 64] },
+    { "id": "saysys", "type": "external", "label": "macOS say", "sublabel": "TTS binary", "pos": [1150, 665], "size": [170, 64] },
+    { "id": "calproviders", "type": "external", "label": "Calendar Providers", "sublabel": "2 calendars", "pos": [32, 594], "size": [180, 64] }
+  ],
+  "boundaries": [
+    { "kind": "security-group", "label": "Trust boundary — external news HTML/RSS + model output are untrusted; scrub & LLM calls degrade gracefully (fallback to original)", "wraps": ["configresolver", "registry", "poller", "sources", "scrub", "tui", "calendar", "live", "enrich", "llm", "tts"] }
+  ],
+  "connections": [
+    { "id": "c1", "from": "configresolver", "to": "registry", "label": "RuntimeConfig", "labelAt": [203, 378] },
+    { "id": "c2", "from": "registry", "to": "poller", "label": "source set", "labelAt": [379, 378] },
+    { "id": "c3", "from": "poller", "to": "sources", "label": "poll (concurrent)", "labelAt": [555, 378] },
+    { "id": "c4", "from": "sources", "to": "newsproviders", "label": "HTTPS", "variant": "dashed", "fromSide": "top", "toSide": "bottom" },
+    { "id": "c5", "from": "sources", "to": "scrub", "label": "raw items", "labelAt": [751, 378] },
+    { "id": "c6", "from": "scrub", "to": "live", "label": "NewsItem", "labelAt": [839, 399], "fromSide": "bottom", "toSide": "top" },
+    { "id": "c7", "from": "live", "to": "enrich", "label": "content", "labelAt": [930, 522] },
+    { "id": "c8", "from": "enrich", "to": "llm", "label": "translate / analyze", "labelAt": [1025, 520], "fromSide": "bottom", "toSide": "top" },
+    { "id": "c9", "from": "llm", "to": "llmapi", "label": "HTTPS", "variant": "dashed", "labelAt": [1235, 534] },
+    { "id": "c10", "from": "llm", "to": "tts", "label": "text to speak", "fromSide": "bottom", "toSide": "top", "labelAt": [1025, 639] },
+    { "id": "c11", "from": "tts", "to": "saysys", "label": "say", "variant": "dashed", "labelAt": [1235, 642] },
+    { "id": "c12", "from": "configresolver", "to": "calendar", "label": "calendar_source", "labelAt": [117, 399], "fromSide": "bottom", "toSide": "top" },
+    { "id": "c13", "from": "calendar", "to": "calproviders", "label": "HTTPS", "variant": "dashed", "fromSide": "bottom", "toSide": "top" },
+    { "id": "c14", "from": "tui", "to": "poller", "label": "drives Poller", "labelAt": [430, 230] }
+  ],
+  "cards": [
+    { "dot": "cyan", "title": "抓取 + 富化 (Ingest & Enrich)", "items": [
+      "NewsSource trait 是唯一扩展点；Poller 并发抓取并按每源游标去重",
+      "外部新闻/模型输出均不可信：scrub 清洗、LLM 失败回退原文"
+    ] },
+    { "dot": "emerald", "title": "表现层 (Presentation)", "items": [
+      "Live CLI 与交互式 TUI 共享 Poller/Enrichment/Calendar",
+      "TTS Worker 用进程内队列把 macOS say 串行化，突发不重叠"
+    ] },
+    { "dot": "amber", "title": "日历 + 配置 (Calendar & Config)", "items": [
+      "Investing.com 失败自动回退华尔街见闻；TUI 语言切换联动数据源",
+      "RuntimeConfig 由 adaq-news.toml + CLI 参数解析"
+    ] }
+  ]
+}

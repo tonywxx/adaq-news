@@ -13,7 +13,7 @@ use reqwest::Client;
 
 use crate::calendar::CalendarEvent;
 use crate::error::NewsError;
-use crate::sources::http::{CHROME_UA, get_text};
+use crate::sources::fetch::{self, ACCEPT_JSON, BodyKind, CHROME_UA, Request};
 
 /// Upstream endpoint for the macro calendar feed.
 pub const ENDPOINT: &str = "https://api-one-wscn.awtmt.com/apiv1/finance/macrodatas";
@@ -33,22 +33,17 @@ pub async fn fetch(
         start.timestamp(),
         end.timestamp()
     );
-    let (status, _headers, body) = get_text(
+    let body = fetch::get(Request {
         client,
-        &url,
-        "wallstreetcn",
-        CHROME_UA,
-        Some(REFERRER),
-        Some("application/json, text/plain, */*"),
-    )
+        url: &url,
+        source_id: "wallstreetcn",
+        ua: CHROME_UA,
+        referer: Some(REFERRER),
+        accept: Some(ACCEPT_JSON),
+        kind: BodyKind::Json,
+    })
     .await?;
-    if !status.is_success() {
-        return Err(NewsError::UpstreamStatus(status.as_u16()));
-    }
-    if !crate::util::looks_like_json(&body) {
-        return Err(NewsError::UnparseableBody);
-    }
-    let v: serde_json::Value = serde_json::from_str(&body)?;
+    let v: serde_json::Value = BodyKind::Json.parse_json(&body)?;
 
     let arr = v["data"]["items"].as_array().cloned().unwrap_or_default();
     let mut events = Vec::new();
@@ -107,7 +102,7 @@ mod tests {
                 .times(1)
                 .respond_with(status_code(200).body(BODY.to_string())),
         );
-        let client = crate::sources::http::shared_client();
+        let client = crate::sources::fetch::feed_client();
         let endpoint = server.url_str("/apiv1/finance/macrodatas");
         let start = Utc.timestamp_opt(1786000000, 0).unwrap();
         let end = Utc.timestamp_opt(1788000000, 0).unwrap();
@@ -133,7 +128,7 @@ mod tests {
                 .times(1)
                 .respond_with(status_code(200).body("<html>blocked</html>".to_string())),
         );
-        let client = crate::sources::http::shared_client();
+        let client = crate::sources::fetch::feed_client();
         let endpoint = server.url_str("/apiv1/finance/macrodatas");
         let start = Utc.timestamp_opt(0, 0).unwrap();
         let end = Utc.timestamp_opt(1, 0).unwrap();
@@ -144,20 +139,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_success_status_is_surfaced() {
+    async fn a_throttle_is_a_rate_limit_not_a_plain_status() {
         let server = Server::run();
         server.expect(
             Expectation::matching(any())
                 .times(1)
                 .respond_with(status_code(429).body("{}".to_string())),
         );
-        let client = crate::sources::http::shared_client();
+        let client = crate::sources::fetch::feed_client();
         let endpoint = server.url_str("/apiv1/finance/macrodatas");
         let start = Utc.timestamp_opt(0, 0).unwrap();
         let end = Utc.timestamp_opt(1, 0).unwrap();
         let err = fetch(&client, &endpoint, start, end)
             .await
             .expect_err("429 must error");
-        assert!(matches!(err, NewsError::UpstreamStatus(429)), "got {err:?}");
+        // 429 now maps to `RateLimited` here exactly as it does for the news
+        // sources: one policy behind one seam, so the calendar can back off too.
+        assert!(matches!(err, NewsError::RateLimited(None)), "got {err:?}");
     }
 }

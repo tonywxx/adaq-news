@@ -1,50 +1,29 @@
-//! FinancialJuice (English) source — RSS feed.
+//! FinancialJuice (English) source — RSS feed with an X guest-page fallback.
 //!
-//! Endpoint returns RSS 2.0 with recent analyst notes and headlines; each item
-//! has a `pubDate` and an HTML `description`. The cursor is the newest `pubDate`
-//! we have seen (unix seconds), so we only ever return items strictly newer.
+//! Cloudflare throttles this feed to roughly one request per minute per IP, so a
+//! 429 is the common case rather than the exception. [`retry_on_rate_limit`]
+//! retries a few times, backing off by the server's `Retry-After` hint; when the
+//! feed stays throttled we fall back to the X guest-page adapter
+//! ([`XFinancialJuice`]) so the stream doesn't go silent.
 //!
-//! Cloudflare throttles this feed to roughly one request per minute per IP, so
-//! a 429 is the common case rather than an exception. [`fetch_with_retry`]
-//! retries a few times, backing off by the server's `Retry-After` hint, before
-//! surfacing the error; when the feed stays throttled we fall back to the X
-//! guest-page adapter ([`XFinancialJuice`]) so the stream doesn't go silent.
-//! The fallback is a plain [`NewsSource`] swapped at the seam, not a
-//! cross-module call.
+//! Both are plain [`NewsSource`] adapters held behind the seam, so the fallback is
+//! an adapter swap rather than a cross-module call, and
+//! [`FinancialJuice::with_adapters`] lets a test drive the whole decision.
 
-use std::future::Future;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use reqwest::Client;
 
 use crate::error::NewsError;
 use crate::model::{Cursor, FetchResult};
 use crate::source::NewsSource;
-use crate::sources::http::shared_client;
-use crate::sources::rss;
+use crate::sources::fetch::retry_on_rate_limit;
+use crate::sources::rss::RssSource;
 use crate::sources::x_financialjuice::XFinancialJuice;
 
-pub struct FinancialJuice {
-    client: Client,
-    fallback: Box<dyn NewsSource>,
-}
-
-impl FinancialJuice {
-    pub fn new() -> Self {
-        Self {
-            client: shared_client(),
-            fallback: Box::new(XFinancialJuice::new()),
-        }
-    }
-}
-
-impl Default for FinancialJuice {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
+/// The id both adapters report, so the cursor, display, and TTS are unchanged
+/// whichever one answered.
+const ID: &str = "financialjuice";
 const ENDPOINT: &str = "https://www.financialjuice.com/feed.ashx?xy=rss";
 const REFERRER: &str = "https://www.financialjuice.com/home";
 
@@ -56,10 +35,37 @@ const MAX_RETRIES: u32 = 3;
 /// blocking the whole refresh for ~90s (the old 30s floor × 3 retries).
 const RETRY_FLOOR: Duration = Duration::from_secs(3);
 
+pub struct FinancialJuice {
+    primary: Box<dyn NewsSource>,
+    fallback: Box<dyn NewsSource>,
+}
+
+impl FinancialJuice {
+    pub fn new() -> Self {
+        Self::with_adapters(
+            Box::new(RssSource::new(ID, "FinancialJuice", ENDPOINT, REFERRER)),
+            Box::new(XFinancialJuice::new()),
+        )
+    }
+
+    /// Choose the two adapters behind the seam. Production passes the RSS feed
+    /// and the X scraper; a test passes two stand-ins to drive the fallback
+    /// decision end-to-end.
+    pub fn with_adapters(primary: Box<dyn NewsSource>, fallback: Box<dyn NewsSource>) -> Self {
+        Self { primary, fallback }
+    }
+}
+
+impl Default for FinancialJuice {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[async_trait]
 impl NewsSource for FinancialJuice {
     fn id(&self) -> &'static str {
-        "financialjuice"
+        ID
     }
 
     fn display_name(&self) -> &'static str {
@@ -67,55 +73,16 @@ impl NewsSource for FinancialJuice {
     }
 
     async fn fetch(&self, since: &Cursor) -> Result<FetchResult, NewsError> {
-        let client = &self.client;
-        let primary = || rss::fetch_rss(client, ENDPOINT, REFERRER, self.id(), since);
-        fetch_with_fallback(primary, self.fallback.as_ref(), since).await
-    }
-}
-
-/// Fetch via `primary` (retrying rate-limits), then fall back to `fallback` if
-/// the feed is still throttled. Any other error is surfaced immediately.
-/// Extracted from [`FinancialJuice::fetch`] so both the retry policy and the
-/// fallback decision can be unit-tested without a live network.
-async fn fetch_with_fallback<F, Fut>(
-    primary: F,
-    fallback: &dyn NewsSource,
-    since: &Cursor,
-) -> Result<FetchResult, NewsError>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<FetchResult, NewsError>>,
-{
-    match fetch_with_retry(primary).await {
-        Ok(fr) => Ok(fr),
-        // RSS feed stayed Cloudflare-throttled: fall back to the account's
-        // public X posts so the news stream doesn't go silent.
-        Err(NewsError::RateLimited(_)) => fallback.fetch(since).await,
-        Err(e) => Err(e),
-    }
-}
-
-/// Fetch via `fetch_fn`, retrying up to [`MAX_RETRIES`] times when the upstream
-/// returns [`NewsError::RateLimited`]. Between attempts we back off by the
-/// server's `Retry-After` hint, or [`RETRY_FLOOR`] when it is absent. Any other
-/// error is surfaced immediately.
-async fn fetch_with_retry<F, Fut>(mut fetch_fn: F) -> Result<FetchResult, NewsError>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<FetchResult, NewsError>>,
-{
-    let mut attempt = 0;
-    loop {
-        match fetch_fn().await {
-            Ok(fr) => return Ok(fr),
-            // Rate-limited: back off by Retry-After (or the floor) and retry,
-            // so a transient 429 doesn't just drop the whole poll.
-            Err(NewsError::RateLimited(after)) if attempt < MAX_RETRIES => {
-                let wait = after.map(Duration::from_secs).unwrap_or(RETRY_FLOOR);
-                attempt += 1;
-                tokio::time::sleep(wait).await;
-            }
-            Err(e) => return Err(e),
+        let primary = || self.primary.fetch(since);
+        // A background poll: honour Cloudflare's `Retry-After` as given, with a
+        // short floor when it omits one.
+        let backoff = |after: Option<u64>| after.map(Duration::from_secs).unwrap_or(RETRY_FLOOR);
+        match retry_on_rate_limit(MAX_RETRIES, backoff, primary).await {
+            Ok(fr) => Ok(fr),
+            // The feed stayed Cloudflare-throttled: read the account's public X
+            // posts instead so the news stream doesn't go silent.
+            Err(NewsError::RateLimited(_)) => self.fallback.fetch(since).await,
+            Err(e) => Err(e),
         }
     }
 }
@@ -123,136 +90,162 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::NewsError;
     use crate::model::NewsItem;
-    use std::cell::Cell;
-    use std::rc::Rc;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
-    fn ok_result() -> FetchResult {
-        FetchResult {
-            items: vec![NewsItem {
-                id: "1".into(),
-                source: "financialjuice",
-                content: "hello".into(),
-                title: None,
-                timestamp: None,
-                url: None,
-            }],
-            next_cursor: "1".into(),
+    /// How a stand-in adapter fails.
+    #[derive(Clone, Copy)]
+    enum Script {
+        Throttled,
+        Status(u16),
+    }
+
+    impl Script {
+        fn error(self) -> NewsError {
+            match self {
+                Self::Throttled => NewsError::RateLimited(Some(0)),
+                Self::Status(status) => NewsError::UpstreamStatus(status),
+            }
         }
     }
 
-    #[tokio::test]
-    async fn succeeds_without_retry() {
-        let calls = Rc::new(Cell::new(0));
-        let res = fetch_with_retry(|| {
-            calls.set(calls.get() + 1);
-            async { Ok(ok_result()) }
-        })
-        .await;
-        assert!(res.is_ok());
-        assert_eq!(calls.get(), 1, "should fetch exactly once on success");
+    /// An adapter that fails for its first `failures` calls, then answers with
+    /// `content`, counting how often it was called.
+    struct Scripted {
+        failures: AtomicU32,
+        calls: AtomicU32,
+        script: Script,
+        content: &'static str,
     }
 
-    #[tokio::test]
-    async fn retries_then_succeeds() {
-        let calls = Rc::new(Cell::new(0));
-        let res = fetch_with_retry(|| {
-            let n = calls.get() + 1;
-            calls.set(n);
-            async move {
-                if n < 3 {
-                    Err(NewsError::RateLimited(Some(0)))
-                } else {
-                    Ok(ok_result())
-                }
+    impl Scripted {
+        fn throttled(failures: u32, content: &'static str) -> Self {
+            Self {
+                failures: AtomicU32::new(failures),
+                calls: AtomicU32::new(0),
+                script: Script::Throttled,
+                content,
             }
-        })
-        .await;
-        assert!(res.is_ok());
-        // two rate-limits followed by one success
-        assert_eq!(calls.get(), 3);
-    }
+        }
 
-    #[tokio::test]
-    async fn gives_up_after_max_retries() {
-        let calls = Rc::new(Cell::new(0));
-        let res = fetch_with_retry(|| {
-            calls.set(calls.get() + 1);
-            async { Err(NewsError::RateLimited(Some(0))) }
-        })
-        .await;
-        assert!(
-            matches!(res, Err(NewsError::RateLimited(_))),
-            "exhausted retries should surface the last rate-limit error"
-        );
-        // initial attempt + MAX_RETRIES retries
-        assert_eq!(calls.get(), 1 + MAX_RETRIES as usize);
+        fn failing(status: u16) -> Self {
+            Self {
+                failures: AtomicU32::new(u32::MAX),
+                calls: AtomicU32::new(0),
+                script: Script::Status(status),
+                content: "unused",
+            }
+        }
     }
-
-    #[tokio::test]
-    async fn non_rate_limit_error_not_retried() {
-        let calls = Rc::new(Cell::new(0));
-        let res = fetch_with_retry(|| {
-            calls.set(calls.get() + 1);
-            async { Err(NewsError::UpstreamStatus(500)) }
-        })
-        .await;
-        assert!(matches!(res, Err(NewsError::UpstreamStatus(500))));
-        assert_eq!(calls.get(), 1, "non rate-limit errors must not be retried");
-    }
-
-    #[tokio::test]
-    async fn throttled_feed_falls_back_through_seam() {
-        // Primary always rate-limited (so retries exhaust), fallback is a mock
-        // NewsSource — proves the fallback is reached through the trait seam.
-        let fallback = MockFallback;
-        let res = fetch_with_fallback(
-            || async { Err(NewsError::RateLimited(Some(0))) },
-            &fallback,
-            &String::new(),
-        )
-        .await;
-        assert!(res.is_ok());
-        assert_eq!(res.unwrap().items[0].content, "fallback item");
-    }
-
-    #[tokio::test]
-    async fn non_rate_limit_error_does_not_fall_back() {
-        let fallback = MockFallback;
-        let res = fetch_with_fallback(
-            || async { Err(NewsError::UpstreamStatus(500)) },
-            &fallback,
-            &String::new(),
-        )
-        .await;
-        assert!(matches!(res, Err(NewsError::UpstreamStatus(500))));
-    }
-
-    /// A fallback that returns a fixed item, used to prove the fallback adapter
-    /// is reached through the trait seam.
-    struct MockFallback;
 
     #[async_trait]
-    impl NewsSource for MockFallback {
+    impl NewsSource for Scripted {
         fn id(&self) -> &'static str {
-            "mock-fallback"
+            ID
         }
         fn display_name(&self) -> &'static str {
-            "MockFallback"
+            "scripted"
         }
         async fn fetch(&self, _since: &Cursor) -> Result<FetchResult, NewsError> {
+            let call = self.calls.fetch_add(1, Ordering::Relaxed);
+            if call < self.failures.load(Ordering::Relaxed) {
+                return Err(self.script.error());
+            }
             Ok(FetchResult {
                 items: vec![NewsItem {
-                    id: "fb".into(),
-                    source: "financialjuice",
-                    content: "fallback item".into(),
+                    id: "1".into(),
+                    source: ID,
+                    content: self.content.into(),
                     title: None,
                     timestamp: None,
                     url: None,
                 }],
-                next_cursor: "fb".into(),
+                next_cursor: Cursor::Resume("done".into()),
             })
         }
+    }
+
+    #[tokio::test]
+    async fn a_throttled_feed_falls_back_to_the_second_adapter() {
+        let fallback = Scripted::throttled(0, "from x");
+        let src = FinancialJuice::with_adapters(
+            Box::new(Scripted::throttled(MAX_RETRIES + 1, "never")),
+            Box::new(fallback),
+        );
+
+        let fr = src.fetch(&Cursor::Latest).await.expect("fallback answers");
+        assert_eq!(fr.items[0].content, "from x");
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_that_clears_never_reaches_the_fallback() {
+        let src = FinancialJuice::with_adapters(
+            Box::new(Scripted::throttled(2, "from rss")),
+            Box::new(Scripted::throttled(0, "never")),
+        );
+
+        let fr = src.fetch(&Cursor::Latest).await.expect("retry succeeds");
+        assert_eq!(fr.items[0].content, "from rss");
+    }
+
+    #[tokio::test]
+    async fn a_non_rate_limit_error_is_not_a_reason_to_fall_back() {
+        let src = FinancialJuice::with_adapters(
+            Box::new(Scripted::failing(500)),
+            Box::new(Scripted::throttled(0, "never either")),
+        );
+
+        let err = src
+            .fetch(&Cursor::Latest)
+            .await
+            .expect_err("a 500 surfaces");
+        assert!(matches!(err, NewsError::UpstreamStatus(500)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn the_composite_reads_both_adapters_through_their_own_seams() {
+        use crate::sources::rss::RssSource;
+        use crate::sources::x_financialjuice::XFinancialJuice;
+        use httptest::{Expectation, Server, matchers::*, responders::*};
+
+        // The RSS feed 429s and the X guest page answers, both served from local
+        // mocks via each adapter's endpoint seam — the first end-to-end coverage
+        // of this pair.
+        let rss = Server::run();
+        rss.expect(
+            Expectation::matching(any())
+                .times(1..)
+                .respond_with(status_code(429).body("error code: 1015")),
+        );
+        let x = Server::run();
+        let guest = r#"<html><body><article>
+            <a href="/financialjuice/status/2089434535662346622">
+              <span class="font-chirp">Tesla readies August launch of Cybercab reported</span>
+            </a>
+        </article></body></html>"#;
+        x.expect(
+            Expectation::matching(any())
+                .times(1)
+                .respond_with(status_code(200).body(guest.to_string())),
+        );
+
+        let src = FinancialJuice::with_adapters(
+            Box::new(RssSource::at(
+                ID,
+                "FinancialJuice",
+                rss.url_str("/feed.ashx"),
+                REFERRER,
+            )),
+            Box::new(XFinancialJuice::at(x.url_str("/financialjuice"))),
+        );
+
+        let fr = src.fetch(&Cursor::Latest).await.expect("fallback answers");
+        assert_eq!(fr.items.len(), 1);
+        assert_eq!(fr.items[0].source, "financialjuice");
+        assert!(
+            fr.items[0]
+                .content
+                .contains("Tesla readies August launch of Cybercab")
+        );
     }
 }

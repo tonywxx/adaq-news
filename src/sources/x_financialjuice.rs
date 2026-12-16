@@ -22,7 +22,7 @@ use crate::error::NewsError;
 use crate::model::{Cursor, FetchResult, NewsItem};
 use crate::source::NewsSource;
 use crate::sources::dedup::keep_newer;
-use crate::sources::http::{CHROME_UA, get_text, shared_client};
+use crate::sources::fetch::{self, CHROME_UA, Request};
 
 const X_URL: &str = "https://x.com/financialjuice";
 
@@ -33,12 +33,20 @@ const SNOWFLAKE_EPOCH_MS: i64 = 1_288_834_974_657;
 /// RSS feed (`financialjuice`) so display/TTS are unchanged.
 pub struct XFinancialJuice {
     client: Client,
+    endpoint: String,
 }
 
 impl XFinancialJuice {
     pub fn new() -> Self {
+        Self::at(X_URL.to_string())
+    }
+
+    /// Scrape another page instead — the seam tests use to serve a captured
+    /// guest page from a local mock.
+    pub fn at(endpoint: String) -> Self {
         Self {
-            client: shared_client(),
+            client: fetch::feed_client(),
+            endpoint,
         }
     }
 }
@@ -60,27 +68,16 @@ impl NewsSource for XFinancialJuice {
     }
 
     async fn fetch(&self, since: &Cursor) -> Result<FetchResult, NewsError> {
-        let (status, _headers, body) = get_text(
-            &self.client,
-            X_URL,
-            "x.com",
-            CHROME_UA,
-            None,
-            Some("text/html"),
-        )
+        let body = fetch::get(Request {
+            client: &self.client,
+            url: &self.endpoint,
+            source_id: "x.com",
+            ua: CHROME_UA,
+            referer: None,
+            accept: Some("text/html"),
+            kind: fetch::BodyKind::Html,
+        })
         .await?;
-
-        if !status.is_success() {
-            return Err(
-                if status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                    || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                {
-                    NewsError::RateLimited(None)
-                } else {
-                    NewsError::UpstreamStatus(status.as_u16())
-                },
-            );
-        }
 
         let items = parse_x_html(&body);
         if items.is_empty() {
@@ -90,15 +87,9 @@ impl NewsSource for XFinancialJuice {
             return Err(NewsError::UnparseableBody);
         }
 
-        let since_ts: i64 = since.parse().unwrap_or(0);
-        // Dedup against the shared cursor (unix seconds); advance it to the
-        // newest timestamp seen so the next poll starts where this one left off.
-        let (out, next_cursor) = keep_newer(items, since_ts);
-
-        Ok(FetchResult {
-            items: out,
-            next_cursor,
-        })
+        // Dedup against the cursor shared with the RSS feed (unix seconds);
+        // advance it to the newest timestamp seen so the next poll starts here.
+        Ok(keep_newer(items, since))
     }
 }
 
@@ -227,6 +218,43 @@ mod tests {
         assert_eq!(ts.year(), 2026);
         assert_eq!(ts.month(), 8);
         assert_eq!(ts.day(), 17);
+    }
+
+    #[tokio::test]
+    async fn a_login_wall_is_a_transient_not_an_empty_timeline() {
+        use httptest::{Expectation, Server, matchers::*, responders::*};
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(request::method_path("GET", "/financialjuice"))
+                .times(1)
+                .respond_with(
+                    status_code(200).body("<html><body>Sign in</body></html>".to_string()),
+                ),
+        );
+        let err = XFinancialJuice::at(server.url_str("/financialjuice"))
+            .fetch(&Cursor::Latest)
+            .await
+            .expect_err("a wall has no posts");
+        assert!(matches!(err, NewsError::UnparseableBody), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn parses_a_captured_guest_page_over_http() {
+        use httptest::{Expectation, Server, matchers::*, responders::*};
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(request::method_path("GET", "/financialjuice"))
+                .times(2)
+                .respond_with(status_code(200).body(SAMPLE.to_string())),
+        );
+        let src = XFinancialJuice::at(server.url_str("/financialjuice"));
+
+        let fr = src.fetch(&Cursor::Latest).await.expect("fetch succeeds");
+        assert_eq!(fr.items.len(), 2);
+        // The cursor is the newest snowflake decoded to unix seconds, so a
+        // resume from it sees nothing older.
+        let second = src.fetch(&fr.next_cursor).await.expect("second fetch");
+        assert!(second.items.is_empty(), "cursor did not advance");
     }
 
     #[test]

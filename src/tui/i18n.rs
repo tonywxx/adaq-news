@@ -15,6 +15,16 @@ pub enum Lang {
     Zh,
 }
 
+impl I18n {
+    /// The keybinding list, projected out of the single [`HELP`] table.
+    pub fn help_lines(&self) -> Vec<(&'static str, &'static str)> {
+        let zh = self.lang == Lang::Zh;
+        HELP.iter()
+            .map(|(key, en, cn)| (*key, if zh { *cn } else { *en }))
+            .collect()
+    }
+}
+
 impl Lang {
     /// The language the app starts with (English).
     pub fn default_lang() -> Self {
@@ -45,11 +55,11 @@ impl Lang {
     }
 
     /// The news source ids that pair with this language. English shows the
-    /// English sources only; Chinese shows everything.
+    /// English sources only; Chinese uses the bilingual live preset.
     pub fn default_news_sources(self) -> Vec<&'static str> {
         match self {
-            Self::En => registry::ids_for_mode(RunMode::En),
-            Self::Zh => registry::ids_for_mode(RunMode::Live),
+            Self::En => registry::ids_for_mode(RunMode::En).to_vec(),
+            Self::Zh => registry::ids_for_mode(RunMode::Live).to_vec(),
         }
     }
 
@@ -66,6 +76,10 @@ impl Lang {
 
 /// All localized strings for one language.
 pub struct I18n {
+    /// Which language these strings are in. Carried so a caller holding an `I18n`
+    /// can project the one keybinding table into the right column without being
+    /// handed the `Lang` separately.
+    pub lang: Lang,
     pub title: &'static str,
     pub tab_home: &'static str,
     pub tab_calendar: &'static str,
@@ -125,15 +139,13 @@ pub struct I18n {
     pub help_title: &'static str,
     /// Title of the data-source picker popup.
     pub picker_title: &'static str,
-    /// Each entry is `(key, description)` so the overlay can render an aligned
-    /// two-column keybinding list.
-    pub help_lines: &'static [(&'static str, &'static str)],
 }
 
 /// Look up the strings for `lang`.
 pub fn for_lang(lang: Lang) -> I18n {
     match lang {
         Lang::En => I18n {
+            lang: Lang::En,
             title: "adaq-news",
             tab_home: "Home",
             tab_calendar: "Calendar",
@@ -175,27 +187,10 @@ pub fn for_lang(lang: Lang) -> I18n {
             lbl_news_src: "news",
             lbl_cal_src: "cal",
             help_title: "Keybindings",
-            picker_title: "Data Source",
-            help_lines: &[
-                ("q / Esc", "Quit (Esc closes this help first)"),
-                ("Tab / ← →", "Switch tab (Home / News / Calendar)"),
-                ("l", "Toggle language (EN / 中文)"),
-                ("h", "Toggle this help (hint shown top-right)"),
-                ("r", "Refresh data"),
-                ("p", "Pause / resume auto-refresh (Live)"),
-                ("a", "Toggle AI analysis"),
-                ("t", "Toggle translation"),
-                ("s", "Toggle speech (TTS)"),
-                ("f", "Pick data source (Space toggle, Enter apply)"),
-                ("n", "Cycle news source"),
-                ("c", "Cycle calendar source"),
-                ("j / k / ↑ / ↓", "Scroll up / down"),
-                ("PgUp / PgDn", "Scroll page"),
-                ("g / G", "Scroll to top / bottom"),
-                ("Enter / Space", "Speak selected item (when speech is on)"),
-            ],
+            picker_title: "Data Source · d recommended news · Enter save",
         },
         Lang::Zh => I18n {
+            lang: Lang::Zh,
             title: "adaq-news",
             tab_home: "首页",
             tab_calendar: "财经日历",
@@ -237,32 +232,103 @@ pub fn for_lang(lang: Lang) -> I18n {
             lbl_news_src: "新闻源",
             lbl_cal_src: "日历源",
             help_title: "快捷键",
-            picker_title: "数据源",
-            help_lines: &[
-                ("q / Esc", "退出（Esc 先关闭帮助）"),
-                ("Tab / ← →", "切换标签页（首页 / 新闻 / 财经日历）"),
-                ("l", "切换语言（英文 / 中文）"),
-                ("h", "打开 / 关闭帮助（提示在右上角）"),
-                ("r", "刷新数据"),
-                ("p", "暂停 / 继续自动刷新（实时 Live）"),
-                ("a", "分析开关"),
-                ("t", "翻译开关"),
-                ("s", "朗读（TTS）开关"),
-                ("f", "选择数据源（空格切换，回车应用）"),
-                ("n", "切换新闻源"),
-                ("c", "切换日历源"),
-                ("j / k / ↑ / ↓", "上 / 下滚动"),
-                ("PgUp / PgDn", "翻页"),
-                ("g / G", "顶部 / 底部"),
-                ("Enter / 空格", "朗读选中项（朗读开启时）"),
-            ],
+            picker_title: "数据源 · d 推荐新闻源 · Enter 保存",
         },
     }
 }
 
+/// Every key binding the app answers, with its help text in both languages.
+///
+/// One table instead of two lists that had to be edited in lockstep. The key column
+/// names physical keys and so is shared; only the descriptions carry a language. The
+/// two lists used to disagree on that too — the same binding read `Enter / Space` in
+/// one and `Enter / 空格` in the other.
+pub const HELP: &[(&str, &str, &str)] = &[
+    (
+        "q / Esc",
+        "Quit (Esc closes this help first)",
+        "退出（Esc 先关闭帮助）",
+    ),
+    (
+        "Tab / ← →",
+        "Switch tab (Home / News / Calendar)",
+        "切换标签页（首页 / 新闻 / 财经日历）",
+    ),
+    (
+        "l",
+        "Toggle language (EN / 中文)",
+        "切换语言（英文 / 中文）",
+    ),
+    (
+        "h",
+        "Toggle this help (hint shown top-right)",
+        "打开 / 关闭帮助（提示在右上角）",
+    ),
+    (
+        "f → d",
+        "Preview recommended news sources",
+        "预选推荐新闻源",
+    ),
+    ("H", "Source health", "新闻源状态"),
+    ("r", "Refresh data", "刷新数据"),
+    (
+        "p",
+        "Pause / resume auto-refresh (Live)",
+        "暂停 / 继续自动刷新（实时 Live）",
+    ),
+    ("a", "Toggle AI analysis", "分析开关"),
+    ("t", "Toggle translation", "翻译开关"),
+    ("s", "Toggle speech (TTS)", "朗读（TTS）开关"),
+    (
+        "f",
+        "Pick data source (Space toggle, Enter apply)",
+        "选择数据源（空格切换，回车应用）",
+    ),
+    ("n", "Cycle news source", "切换新闻源"),
+    ("c", "Cycle calendar source", "切换日历源"),
+    ("j / k / ↑ / ↓", "Scroll up / down", "上 / 下滚动"),
+    ("PgUp / PgDn", "Scroll page", "翻页"),
+    ("g / G", "Scroll to top / bottom", "顶部 / 底部"),
+    (
+        "Enter / Space",
+        "Speak selected item (when speech is on)",
+        "朗读选中项（朗读开启时）",
+    ),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_help_table_serves_both_languages() {
+        // The single table is the point: both columns exist for every binding, so
+        // neither language can gain or lose a row the other does not have.
+        assert_eq!(HELP.len(), 18);
+        assert!(HELP.iter().any(|(key, _, _)| *key == "H"));
+        for (keys, en, zh) in HELP {
+            assert!(
+                !keys.is_empty() && !en.is_empty() && !zh.is_empty(),
+                "{keys}"
+            );
+        }
+        for lang in [Lang::En, Lang::Zh] {
+            let lines = for_lang(lang).help_lines();
+            assert_eq!(lines.len(), HELP.len());
+            assert_eq!(
+                lines[0].0, "q / Esc",
+                "key column is shared, not translated"
+            );
+            assert_ne!(lines[0].1, lines[HELP.len() - 1].1);
+        }
+        let en = for_lang(Lang::En).help_lines();
+        let zh = for_lang(Lang::Zh).help_lines();
+        assert_ne!(
+            en[3].1, zh[3].1,
+            "the descriptions must actually differ by language"
+        );
+        assert_eq!(en[3].0, zh[3].0, "and the keys must not");
+    }
 
     #[test]
     fn lang_toggles_between_en_and_zh() {
@@ -292,7 +358,7 @@ mod tests {
             Lang::En.default_calendar_source(),
             adaq_news::CalendarSource::Investing
         );
-        // Chinese pairs with all news sources (live) and Wall Street CN.
+        // Chinese pairs with the recommended live preset and Wall Street CN.
         assert_eq!(
             Lang::Zh.default_news_sources(),
             registry::ids_for_mode(RunMode::Live)
@@ -350,7 +416,7 @@ mod tests {
             assert!(!s.lbl_cal_src.is_empty());
             assert!(!s.help_title.is_empty());
             assert!(!s.picker_title.is_empty());
-            assert!(!s.help_lines.is_empty());
+            assert!(!s.help_lines().is_empty());
         }
     }
 

@@ -8,13 +8,19 @@
 
 # ---- 运行模式 / Run mode ----
 [run]
+# text / json (once or --calendar) / jsonl (including live streams)
+format = "text"
+
 # 监控的新闻源组合 / Which news sources to monitor.
-# 可选值 / One of: live, once, cls, em, fj, gn, yahoo, en
-#   live   监控全部源（默认）/ monitor all sources (default)
+# 可选值 / One of: live, once, em, fj, sina, jin10, ths, gn, en, cls, yahoo
+#   live   推荐组合（东方财富、FinancialJuice、新浪 7x24）/ recommended bilingual feeds
 #   once   只抓取一次后退出 / fetch once then exit
 #   cls    Cailianpress 仅此 / Cailianpress only
 #   em     Eastmoney 仅此 / Eastmoney only
 #   fj     FinancialJuice 仅此 / FinancialJuice only
+#   sina   新浪 7x24 / Sina only
+#   jin10  金十数据 / Jin10 only
+#   ths    同花顺 / Tonghuashun only
 #   gn     Google News 仅此 / Google News only
 #   yahoo  Yahoo Finance 仅此 / Yahoo Finance only
 #   en     两个英文源 / both English sources
@@ -137,11 +143,16 @@ default_tab = "home"
 
 # 由 TUI 内按 f 选择数据源后自动保存（无需手动填写）。
 # TUI data sources, auto-saved after pressing `f` in the app (no need to edit by hand).
-#   news_sources   启用的新闻源 id 列表（按此顺序）；留空/省略则按启动语言取默认值。
-#                  List of enabled news source ids (in this order); empty/omitted => language default.
-#   calendar_source 财经日历来源：investing（默认）或 wallstreetcn
-#                  Calendar source: investing (default) or wallstreetcn
-# news_sources = ["cailianpress", "eastmoney", "financialjuice", "google", "wallstreetcn"]
+#   news_sources   启用的新闻源 id 集合；实际抓取顺序按注册表的展示顺序，与此处的书写顺序无关。
+#                  留空/省略则按启动语言取默认值。由 App 内 `f` 选择器回写。
+#                  Set of enabled news source ids; polling order follows the registry's
+#                  display order, not the order written here. Empty/omitted => language default.
+#   calendar_source 财经日历 provider，由 `f` 选择器回写。优先级：本键 >
+#                  --calendar-source / [calendar].source > 启动语言默认值。
+#                  Calendar provider, rewritten by the in-app `f` picker. Precedence: this key >
+#                  --calendar-source / [calendar].source > the startup language's default.
+# f → d → Enter 采用推荐组合 / save recommended news sources
+# news_sources = ["eastmoney", "financialjuice", "sina"]
 # calendar_source = "investing"
 
 # ---- 提示语模板 / Prompt templates ----

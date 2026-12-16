@@ -1,13 +1,11 @@
 //! Shared RSS 2.0 fetch/parse for English news sources.
 //!
-//! FinancialJuice, Yahoo, and CNBC all expose standard RSS with a `pubDate` and
-//! an HTML `description`. This helper does the request (browser-like headers to
-//! dodge WAF/rate-limits) and the per-source cursor dedup, so each source only
-//! supplies its endpoint, referer, and id.
-//!
-//! [`RssSource`] is the data-driven adapter: one implementation serves every
-//! plain RSS feed, instantiated by the registry from a `(endpoint, referer)`
-//! row instead of a per-feed boilerplate module.
+//! FinancialJuice, Google News and Yahoo Finance all expose standard RSS with a
+//! `pubDate` and an HTML `description`. The request, the upstream-status policy,
+//! and the cursor dedup now live behind [`fetch`] and
+//! [`keep_newer`], so [`RssSource`] carries only the
+//! endpoint, referer, and ids that distinguish one feed from another — one row of
+//! data per feed, not one module per feed.
 
 use std::io::Cursor;
 
@@ -18,17 +16,20 @@ use crate::error::NewsError;
 use crate::model::{Cursor as PCursor, FetchResult, NewsItem};
 use crate::scrub;
 use crate::source::NewsSource;
-use crate::sources::dedup::keep_newer;
-use crate::sources::http::{CHROME_UA, get_text, shared_client};
+use crate::sources::{
+    dedup::keep_newer,
+    fetch::{self, BodyKind, CHROME_UA, Request},
+};
 use crate::util::parse_rfc2822;
 
-/// A plain RSS feed as a [`NewsSource`]: carries its own endpoint, referer, and
-/// ids, so the registry can build any number of feeds from data rows.
+const ACCEPT_XML: &str = "application/rss+xml, application/xml;q=0.9, */*;q=0.8";
+
+/// A plain RSS feed as a [`NewsSource`].
 pub struct RssSource {
     client: Client,
     id: &'static str,
     display: &'static str,
-    endpoint: &'static str,
+    endpoint: String,
     referer: &'static str,
 }
 
@@ -39,8 +40,19 @@ impl RssSource {
         endpoint: &'static str,
         referer: &'static str,
     ) -> Self {
+        Self::at(id, display, endpoint.to_string(), referer)
+    }
+
+    /// The same feed description reading another endpoint — the seam tests use to
+    /// point a real feed at a local mock.
+    pub fn at(
+        id: &'static str,
+        display: &'static str,
+        endpoint: String,
+        referer: &'static str,
+    ) -> Self {
         Self {
-            client: shared_client(),
+            client: fetch::feed_client(),
             id,
             display,
             endpoint,
@@ -60,56 +72,23 @@ impl NewsSource for RssSource {
     }
 
     async fn fetch(&self, since: &PCursor) -> Result<FetchResult, NewsError> {
-        fetch_rss(&self.client, self.endpoint, self.referer, self.id, since).await
+        let body = fetch::get(Request {
+            client: &self.client,
+            url: &self.endpoint,
+            source_id: self.id,
+            ua: CHROME_UA,
+            referer: Some(self.referer),
+            accept: Some(ACCEPT_XML),
+            kind: BodyKind::Xml,
+        })
+        .await?;
+        parse_rss(self.id, since, &body)
     }
-}
-
-/// Fetch and parse an RSS 2.0 feed, returning only items strictly newer than the
-/// `since` cursor (newest `pubDate` in unix seconds). HTML in descriptions is
-/// stripped; items without a parseable date or empty content are dropped.
-///
-/// This is the transport half: it performs the HTTP request and maps a non-200
-/// into a [`NewsError`], then delegates the body to the pure [`parse_rss`].
-pub async fn fetch_rss(
-    client: &Client,
-    endpoint: &str,
-    referer: &str,
-    source_id: &'static str,
-    since: &PCursor,
-) -> Result<FetchResult, NewsError> {
-    // Distinguish a WAF/rate-limit block from a genuine success. Cloudflare
-    // answers 429 ("error code: 1015") with a plain-text body that would
-    // otherwise fail the RSS parse and be misreported as "unparseable body".
-    let (status, headers, text) = get_text(
-        client,
-        endpoint,
-        source_id,
-        CHROME_UA,
-        Some(referer),
-        Some("application/rss+xml, application/xml;q=0.9, */*;q=0.8"),
-    )
-    .await?;
-    if !status.is_success() {
-        let retry_after = headers
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok());
-        return Err(
-            if status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-            {
-                NewsError::RateLimited(retry_after)
-            } else {
-                NewsError::UpstreamStatus(status.as_u16())
-            },
-        );
-    }
-    parse_rss(source_id, since, &text)
 }
 
 /// Parse an RSS 2.0 body into items. The pure, network-free half of
-/// [`fetch_rss`]: owns the channel read and item/cursor construction, so the
-/// parsing logic is unit-testable without an HTTP mock.
+/// [`RssSource::fetch`]: owns the channel read and item/cursor construction, so
+/// the parsing logic is unit-testable without an HTTP mock.
 pub fn parse_rss(
     source_id: &'static str,
     since: &PCursor,
@@ -118,31 +97,32 @@ pub fn parse_rss(
     let channel =
         rss::Channel::read_from(Cursor::new(text)).map_err(|_| NewsError::UnparseableBody)?;
 
-    let since_ts = since.parse::<i64>().unwrap_or(0);
     let mut all = Vec::new();
     for it in channel.items {
-        let ts = it.pub_date.as_deref().and_then(parse_rfc2822);
-        let ts = match ts {
-            Some(t) => t,
-            None => continue,
+        let Some(ts) = it.pub_date.as_deref().and_then(parse_rfc2822) else {
+            continue;
         };
         let raw_desc = scrub::strip_html(it.description.as_deref().unwrap_or(""));
         // FinancialJuice puts the headline in <title> and leaves <description>
         // empty for most items; fall back to the title so those headlines are
         // not silently dropped.
         let (content, title) = if raw_desc.is_empty() {
-            match &it.title {
-                Some(t) if !t.is_empty() => (t.clone(), None),
-                _ => continue,
+            match it.title.filter(|t| !t.is_empty()) {
+                Some(t) => (t.clone(), None),
+                None => continue,
             }
         } else {
             (raw_desc, it.title)
         };
+        if content.is_empty() {
+            continue;
+        }
         let id = it
             .guid
-            .as_ref()
-            .map(|g| g.value.clone())
-            .unwrap_or_else(|| it.link.clone().unwrap_or_default());
+            .map(|g| g.value)
+            .filter(|v| !v.is_empty())
+            .or(it.link.clone())
+            .unwrap_or_default();
         all.push(NewsItem {
             id,
             source: source_id,
@@ -153,10 +133,7 @@ pub fn parse_rss(
         });
     }
 
-    // Keep only items strictly newer than the cursor (no duplicates across
-    // polls), advancing the cursor to the newest timestamp seen.
-    let (items, next_cursor) = keep_newer(all, since_ts);
-    Ok(FetchResult { items, next_cursor })
+    Ok(keep_newer(all, since))
 }
 
 #[cfg(test)]
@@ -190,29 +167,28 @@ mod tests {
   </channel>
 </rss>"#;
 
-    fn client() -> Client {
-        shared_client()
+    fn feed(server: &Server) -> RssSource {
+        RssSource::at("test", "Test", server.url_str("/feed.xml"), "r")
+    }
+
+    /// Serve `FEED` (or the given body) with 200 from the feed path.
+    fn respond(server: &Server, body: &str) {
+        server.expect(
+            Expectation::matching(request::method_path("GET", "/feed.xml"))
+                .times(1..)
+                .respond_with(status_code(200).body(body.to_string())),
+        );
     }
 
     #[tokio::test]
     async fn parses_items_and_advances_cursor() {
         let server = Server::run();
-        server.expect(
-            Expectation::matching(request::method_path("GET", "/feed.xml"))
-                .times(1)
-                .respond_with(status_code(200).body(FEED.to_string())),
-        );
-        let url = server.url_str("/feed.xml");
+        respond(&server, FEED);
 
-        let fr = fetch_rss(
-            &client(),
-            &url,
-            "https://example.com",
-            "test",
-            &String::new(),
-        )
-        .await
-        .expect("fetch succeeds");
+        let fr = feed(&server)
+            .fetch(&PCursor::Latest)
+            .await
+            .expect("fetch succeeds");
 
         assert_eq!(fr.items.len(), 2, "no-date item must be dropped");
         // HTML stripped from description.
@@ -227,13 +203,13 @@ mod tests {
             .unwrap()
             .timestamp()
             .to_string();
-        assert_eq!(fr.next_cursor, expected);
+        assert_eq!(fr.next_cursor.unix_seconds(), expected.parse().ok());
     }
 
     #[test]
     fn parse_works_without_network() {
         // The pure parse path needs no HTTP mock — only the feed body.
-        let fr = parse_rss("test", &String::new(), FEED).expect("parse");
+        let fr = parse_rss("test", &PCursor::Latest, FEED).expect("parse");
         assert_eq!(fr.items.len(), 2, "no-date item must be dropped");
         assert_eq!(fr.items[0].content, "Market opens higher");
         assert_eq!(fr.items[0].url.as_deref(), Some("https://example.com/1"));
@@ -244,23 +220,15 @@ mod tests {
     #[tokio::test]
     async fn returns_only_items_newer_than_cursor() {
         let server = Server::run();
-        server.expect(
-            Expectation::matching(any())
-                .times(1..)
-                .respond_with(status_code(200).body(FEED.to_string())),
-        );
-        let url = server.url_str("/feed.xml");
+        respond(&server, FEED);
+        let src = feed(&server);
 
         // First poll: everything returned, cursor set to the newest item.
-        let first = fetch_rss(&client(), &url, "r", "test", &String::new())
-            .await
-            .expect("first fetch");
+        let first = src.fetch(&PCursor::Latest).await.expect("first fetch");
         assert_eq!(first.items.len(), 2);
 
         // Second poll with the advanced cursor: nothing older remains.
-        let second = fetch_rss(&client(), &url, "r", "test", &first.next_cursor)
-            .await
-            .expect("second fetch");
+        let second = src.fetch(&first.next_cursor).await.expect("second fetch");
         assert!(
             second.items.is_empty(),
             "cursor dedup must drop everything old"
@@ -272,13 +240,13 @@ mod tests {
     async fn rate_limited_returns_retry_after() {
         let server = Server::run();
         server.expect(
-            Expectation::matching(any())
+            Expectation::matching(request::method_path("GET", "/feed.xml"))
                 .times(1)
                 .respond_with(status_code(429).insert_header("Retry-After", "45")),
         );
-        let url = server.url_str("/feed.xml");
 
-        let err = fetch_rss(&client(), &url, "r", "test", &String::new())
+        let err = feed(&server)
+            .fetch(&PCursor::Latest)
             .await
             .expect_err("429 must error");
         assert!(
@@ -291,13 +259,14 @@ mod tests {
     async fn non_rate_limit_status_is_upstream_error() {
         let server = Server::run();
         server.expect(
-            Expectation::matching(any())
+            // A body that *is* XML, so the status itself is all there is to report.
+            Expectation::matching(request::method_path("GET", "/feed.xml"))
                 .times(1)
-                .respond_with(status_code(500)),
+                .respond_with(status_code(500).body(FEED.to_string())),
         );
-        let url = server.url_str("/feed.xml");
 
-        let err = fetch_rss(&client(), &url, "r", "test", &String::new())
+        let err = feed(&server)
+            .fetch(&PCursor::Latest)
             .await
             .expect_err("500 must error");
         assert!(matches!(err, NewsError::UpstreamStatus(500)), "got {err:?}");
@@ -306,14 +275,10 @@ mod tests {
     #[tokio::test]
     async fn unparseable_body_reported() {
         let server = Server::run();
-        server.expect(
-            Expectation::matching(any())
-                .times(1)
-                .respond_with(status_code(200).body("not xml at all".to_string())),
-        );
-        let url = server.url_str("/feed.xml");
+        respond(&server, "not xml at all");
 
-        let err = fetch_rss(&client(), &url, "r", "test", &String::new())
+        let err = feed(&server)
+            .fetch(&PCursor::Latest)
             .await
             .expect_err("non-xml body must error");
         assert!(matches!(err, NewsError::UnparseableBody), "got {err:?}");

@@ -9,8 +9,19 @@ pub mod investing;
 pub mod wscn;
 
 use chrono::{DateTime, Utc};
+use reqwest::Client;
 
 use crate::error::NewsError;
+use crate::sources::fetch::{self, retry_on_rate_limit};
+use futures::future::Either;
+
+/// Retries a provider gives it when the upstream reports a rate limit.
+const RETRIES_ON_THROTTLE: u32 = 1;
+/// Wait when a throttle carries no `Retry-After`.
+const THROTTLE_FLOOR: std::time::Duration = std::time::Duration::from_millis(500);
+/// Never wait longer than this for a foreground calendar read, whatever the
+/// upstream asked for.
+const THROTTLE_CAP: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// A single normalized economic-calendar event.
 #[derive(Debug, Clone)]
@@ -46,7 +57,47 @@ pub enum CalendarSource {
     Wallstreetcn,
 }
 
+/// Outcome of [`CalendarSource::fetch_with_fallback`]: the events plus which
+/// provider actually served them and whether a fallback happened, so callers can
+/// surface it in their own words.
+#[derive(Debug)]
+pub struct CalendarFetch {
+    /// The fetched events, sorted chronologically.
+    pub events: Vec<CalendarEvent>,
+    /// The provider that actually served the data.
+    pub served: CalendarSource,
+    pub fell_back: bool,
+}
+
+impl CalendarFetch {
+    /// Whether the primary provider failed and we fell back to the secondary.
+    pub fn fell_back(&self) -> bool {
+        self.fell_back
+    }
+
+    /// The provider that was asked for, when a fallback happened.
+    ///
+    /// The library reports the *fact* (`fell_back`, [`Self::served`], this) and
+    /// leaves the sentence to the frontend: the CLI prints one, the TUI prints the
+    /// entry from its own language table. A canonical string here only ever drifted
+    /// from those.
+    pub fn fell_back_from(&self) -> Option<CalendarSource> {
+        self.fell_back.then(|| {
+            CalendarSource::CHAIN
+                .iter()
+                .find(|p| p.fallback() == Some(self.served))
+                .copied()
+        })?
+    }
+}
+
 impl CalendarSource {
+    /// The providers in preference order. A request for one of them falls back to
+    /// whichever comes *next in this list*, so "Investing first, Wallstreetcn as
+    /// backup" is a property of one declaration rather than an `if` in the fetch
+    /// path — and adding a third provider is one variant here.
+    pub const CHAIN: &'static [CalendarSource] = &[Self::Investing, Self::Wallstreetcn];
+
     /// Parse a config/CLI string into a `CalendarSource`.
     pub fn parse(s: &str) -> Option<Self> {
         match s {
@@ -72,106 +123,116 @@ impl CalendarSource {
         }
     }
 
-    /// Fetch from a single provider (`time` in `[start, end]`), sorted
-    /// chronologically. This is the low-level one-shot fetch: it does **not**
-    /// fall back. Callers that want the Investing→Wallstreetcn guarantee should
-    /// use [`CalendarSource::fetch_with_fallback`] instead.
+    /// Where this provider is read from.
+    pub fn endpoint(&self) -> &'static str {
+        match self {
+            Self::Investing => investing::ENDPOINT,
+            Self::Wallstreetcn => wscn::ENDPOINT,
+        }
+    }
+
+    /// The provider to try when this one fails, or `None` for the last link.
+    fn fallback(&self) -> Option<Self> {
+        let me = Self::CHAIN.iter().position(|p| p == self)?;
+        Self::CHAIN.get(me + 1).copied()
+    }
+
+    /// Fetch from this provider alone (`time` in `[start, end]`), sorted
+    /// chronologically. Transport comes in as a dependency so a caller (or test)
+    /// controls timeouts and origins.
     pub async fn fetch(
         &self,
+        client: &Client,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<Vec<CalendarEvent>, NewsError> {
-        let client = crate::sources::http::shared_client();
-        let mut events = match self {
-            Self::Investing => investing::fetch(&client, investing::ENDPOINT, start, end).await?,
-            Self::Wallstreetcn => wscn::fetch(&client, wscn::ENDPOINT, start, end).await?,
+        self.fetch_at(client, self.endpoint(), start, end).await
+    }
+
+    async fn fetch_at(
+        &self,
+        client: &Client,
+        endpoint: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<CalendarEvent>, NewsError> {
+        let read = || match self {
+            Self::Investing => Either::Left(investing::fetch(client, endpoint, start, end)),
+            Self::Wallstreetcn => Either::Right(wscn::fetch(client, endpoint, start, end)),
         };
+        // A throttle gets one more try before the chain moves to the next
+        // provider, and the wait is capped: this is a startup banner, so sitting
+        // for a Cloudflare `Retry-After` of a minute would be worse than the
+        // fallback it delayed.
+        let mut events = retry_on_rate_limit(
+            RETRIES_ON_THROTTLE,
+            fetch::capped_backoff(THROTTLE_FLOOR, THROTTLE_CAP),
+            read,
+        )
+        .await?;
         events.sort_by_key(|e| e.time);
         Ok(events)
     }
 
-    /// Fetch honoring the domain guarantee: when `self == Investing`, a failure
-    /// automatically retries against Wallstreetcn (Investing.com sits behind
-    /// Cloudflare and often 403s a plain client). The fallback is owned here in
+    /// Fetch honoring the domain guarantee: when this provider fails, retry
+    /// against the next link of [`Self::CHAIN`]. (Investing.com sits behind
+    /// Cloudflare and often 403s a plain client.) The fallback is owned here in
     /// the calendar module, so any consumer — CLI, TUI, or a future quant
     /// backend — gets it for free from a single method call.
+    ///
+    /// Unlike [`Self::fetch`], which is a single provider's promise.
     pub async fn fetch_with_fallback(
         &self,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<CalendarFetch, String> {
-        self.fetch_with_fallback_to(investing::ENDPOINT, wscn::ENDPOINT, start, end)
-            .await
+        let client = fetch::feed_client();
+        self.fetch_via(
+            &client,
+            &|src: CalendarSource| src.endpoint().to_string(),
+            start,
+            end,
+        )
+        .await
     }
-}
 
-/// Outcome of [`CalendarSource::fetch_with_fallback`]: the events plus which
-/// provider actually served them and whether a fallback happened (so callers
-/// can surface it without printing here).
-#[derive(Debug)]
-pub struct CalendarFetch {
-    /// The fetched events, sorted chronologically.
-    pub events: Vec<CalendarEvent>,
-    /// The provider that actually served the data.
-    pub served: CalendarSource,
-    /// Whether the primary attempt failed and we fell back to the secondary.
-    pub fell_back: bool,
-}
-
-impl CalendarSource {
-    /// Like [`CalendarSource::fetch_with_fallback`] but with overridable
-    /// endpoints, so the fallback chain can be exercised against mock servers.
-    pub async fn fetch_with_fallback_to(
+    /// The fallback chain with each provider's origin resolved by `endpoint`.
+    ///
+    /// This is the seam the tests use to point the chain at mock servers: the
+    /// mapping is keyed by provider, so a test cannot pair one provider's URL
+    /// with another's fetch function by position.
+    pub async fn fetch_via(
         &self,
-        investing_endpoint: &str,
-        wscn_endpoint: &str,
+        client: &Client,
+        endpoint: &(dyn Fn(CalendarSource) -> String + Sync),
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<CalendarFetch, String> {
-        let client = crate::sources::http::shared_client();
-        let try_one = |src: CalendarSource| {
-            let client = &client;
-            async move {
-                match src {
-                    CalendarSource::Investing => {
-                        investing::fetch(client, investing_endpoint, start, end).await
-                    }
-                    CalendarSource::Wallstreetcn => {
-                        wscn::fetch(client, wscn_endpoint, start, end).await
-                    }
-                }
-            }
-        };
-        if *self == CalendarSource::Investing {
-            match try_one(CalendarSource::Investing).await {
-                Ok(events) => {
-                    return Ok(CalendarFetch {
-                        events,
-                        served: CalendarSource::Investing,
-                        fell_back: false,
-                    });
-                }
-                Err(first) => match try_one(CalendarSource::Wallstreetcn).await {
-                    Ok(events) => {
-                        return Ok(CalendarFetch {
-                            events,
-                            served: CalendarSource::Wallstreetcn,
-                            fell_back: true,
-                        });
-                    }
-                    Err(second) => {
-                        return Err(format!("investing: {first}; wallstreetcn: {second}"));
-                    }
-                },
-            }
-        }
-        match try_one(*self).await {
+        match self.fetch_at(client, &endpoint(*self), start, end).await {
             Ok(events) => Ok(CalendarFetch {
                 events,
                 served: *self,
                 fell_back: false,
             }),
-            Err(e) => Err(e.to_string()),
+            Err(first) => {
+                let Some(next) = self.fallback() else {
+                    return Err(format!("{}: {first}", self.name()));
+                };
+                match next.fetch_at(client, &endpoint(next), start, end).await {
+                    Ok(events) => Ok(CalendarFetch {
+                        events,
+                        served: next,
+                        fell_back: true,
+                    }),
+                    // Both links failed: name both, so a user can tell which one
+                    // to go look at.
+                    Err(second) => Err(format!(
+                        "{}: {first}; {}: {second}",
+                        self.name(),
+                        next.name()
+                    )),
+                }
+            }
         }
     }
 }
@@ -192,6 +253,33 @@ mod tests {
     const WSCN_BODY: &str = r#"{"code":0,"message":"","data":{"items":[
         {"id":1,"public_date":1786410605,"country":"中国","title":"测试事件","importance":3,"actual":"1","forecast":"2","previous":"3"}
     ]}}"#;
+
+    fn client() -> Client {
+        fetch::feed_client()
+    }
+
+    /// Resolve each provider to a local mock's URL.
+    fn mock<'a>(
+        inv: &'a httptest::Server,
+        wscn: &'a httptest::Server,
+    ) -> impl Fn(CalendarSource) -> String + 'a {
+        move |src| match src {
+            CalendarSource::Investing => inv.url_str("/i"),
+            CalendarSource::Wallstreetcn => wscn.url_str("/w"),
+        }
+    }
+
+    #[test]
+    fn the_chain_is_the_fallback_order() {
+        // Both facts the fetch path relies on, stated as data.
+        assert_eq!(
+            CalendarSource::Investing.fallback(),
+            Some(CalendarSource::Wallstreetcn)
+        );
+        assert_eq!(CalendarSource::Wallstreetcn.fallback(), None);
+        assert_eq!(CalendarSource::Investing.endpoint(), investing::ENDPOINT);
+        assert_eq!(CalendarSource::Wallstreetcn.endpoint(), wscn::ENDPOINT);
+    }
 
     #[test]
     fn parse_well_known_and_unknown() {
@@ -237,14 +325,92 @@ mod tests {
         let end = Utc.with_ymd_and_hms(2026, 8, 17, 0, 0, 0).unwrap();
 
         let got = CalendarSource::Investing
-            .fetch_with_fallback_to(&inv.url_str("/i"), &wscn.url_str("/w"), start, end)
+            .fetch_via(&client(), &mock(&inv, &wscn), start, end)
             .await
             .expect("fetch");
-        assert!(!got.fell_back, "primary success must not fall back");
+        assert!(!got.fell_back(), "primary success must not fall back");
+        assert_eq!(got.fell_back_from(), None);
         assert_eq!(got.served, CalendarSource::Investing);
         assert_eq!(got.events.len(), 1);
         assert_eq!(got.events[0].source, "investing");
         wscn.verify_and_clear();
+    }
+
+    #[tokio::test]
+    async fn a_throttle_is_asked_again_before_the_chain_moves_on() {
+        // `times(2)`, not `times(1)`: a 429 now gets the single retry the news
+        // sources already had before the chain falls through to Wallstreetcn. A
+        // 403 still falls back immediately — see
+        // `investing_failure_falls_back_to_wallstreetcn`.
+        let mut inv = Server::run();
+        inv.expect(
+            Expectation::matching(any())
+                .times(2)
+                .respond_with(status_code(429).body("{}".to_string())),
+        );
+        let wscn = Server::run();
+        wscn.expect(
+            Expectation::matching(any())
+                .times(1)
+                .respond_with(status_code(200).body(WSCN_BODY.to_string())),
+        );
+        let start = Utc.with_ymd_and_hms(2026, 8, 10, 0, 0, 0).unwrap();
+        let end = Utc.with_ymd_and_hms(2026, 8, 17, 0, 0, 0).unwrap();
+
+        let got = CalendarSource::Investing
+            .fetch_via(&client(), &mock(&inv, &wscn), start, end)
+            .await
+            .expect("the fallback answers");
+        assert!(got.fell_back(), "two throttles means the chain moves on");
+        assert_eq!(got.served, CalendarSource::Wallstreetcn);
+        inv.verify_and_clear();
+    }
+
+    #[tokio::test]
+    async fn a_long_retry_after_hint_is_capped_for_a_foreground_read() {
+        // `Retry-After: 3600` must not stall a startup banner for an hour when the
+        // point of the error is that the other provider answers right now.
+        let mut inv = Server::run();
+        inv.expect(
+            Expectation::matching(any()).times(2).respond_with(
+                status_code(429)
+                    .insert_header("retry-after", "3600")
+                    .body("{}".to_string()),
+            ),
+        );
+        let wscn = Server::run();
+        wscn.expect(
+            Expectation::matching(any())
+                .times(1)
+                .respond_with(status_code(200).body(WSCN_BODY.to_string())),
+        );
+        let start = Utc.with_ymd_and_hms(2026, 8, 10, 0, 0, 0).unwrap();
+        let end = Utc.with_ymd_and_hms(2026, 8, 17, 0, 0, 0).unwrap();
+
+        let began = std::time::Instant::now();
+        let got = CalendarSource::Investing
+            .fetch_via(&client(), &mock(&inv, &wscn), start, end)
+            .await
+            .expect("falls back");
+        assert!(got.fell_back());
+        assert!(
+            began.elapsed() < THROTTLE_CAP * 2 + std::time::Duration::from_secs(1),
+            "slept {:?}; the cap was not applied",
+            began.elapsed()
+        );
+        inv.verify_and_clear();
+    }
+
+    #[test]
+    fn capped_backoff_honours_the_hint_but_never_exceeds_the_cap() {
+        let backoff = fetch::capped_backoff(THROTTLE_FLOOR, THROTTLE_CAP);
+        assert_eq!(backoff(None), THROTTLE_FLOOR, "no hint means the floor");
+        assert_eq!(
+            backoff(Some(1)),
+            std::time::Duration::from_secs(1),
+            "a short hint is kept"
+        );
+        assert_eq!(backoff(Some(3600)), THROTTLE_CAP, "a long hint is capped");
     }
 
     #[tokio::test]
@@ -265,10 +431,11 @@ mod tests {
         let end = Utc.with_ymd_and_hms(2026, 8, 17, 0, 0, 0).unwrap();
 
         let got = CalendarSource::Investing
-            .fetch_with_fallback_to(&inv.url_str("/i"), &wscn.url_str("/w"), start, end)
+            .fetch_via(&client(), &mock(&inv, &wscn), start, end)
             .await
             .expect("fallback should succeed");
-        assert!(got.fell_back, "403 on primary must trigger fallback");
+        assert!(got.fell_back(), "403 on primary must trigger fallback");
+        assert_eq!(got.fell_back_from(), Some(CalendarSource::Investing));
         assert_eq!(got.served, CalendarSource::Wallstreetcn);
         assert_eq!(got.events.len(), 1);
         assert_eq!(got.events[0].source, "wallstreetcn");
@@ -284,15 +451,16 @@ mod tests {
         );
         let wscn = Server::run();
         wscn.expect(
+            // The secondary provider is asked too, so it sees its own retry.
             Expectation::matching(any())
-                .times(1)
+                .times(2)
                 .respond_with(status_code(429).body("{}".to_string())),
         );
         let start = Utc.with_ymd_and_hms(2026, 8, 10, 0, 0, 0).unwrap();
         let end = Utc.with_ymd_and_hms(2026, 8, 17, 0, 0, 0).unwrap();
 
         let err = CalendarSource::Investing
-            .fetch_with_fallback_to(&inv.url_str("/i"), &wscn.url_str("/w"), start, end)
+            .fetch_via(&client(), &mock(&inv, &wscn), start, end)
             .await
             .expect_err("both failing must error");
         // The combined message names both providers so the user can tell what broke.
@@ -304,19 +472,20 @@ mod tests {
     async fn wallstreetcn_direct_has_no_fallback() {
         // Requesting Wallstreetcn directly never falls back to Investing, even
         // if Wallstreetcn itself fails.
-        let wscn = Server::run();
+        let mut wscn = Server::run();
         wscn.expect(
             Expectation::matching(any())
-                .times(1)
+                .times(2)
                 .respond_with(status_code(429).body("{}".to_string())),
         );
         let start = Utc.with_ymd_and_hms(2026, 8, 10, 0, 0, 0).unwrap();
         let end = Utc.with_ymd_and_hms(2026, 8, 17, 0, 0, 0).unwrap();
 
         let err = CalendarSource::Wallstreetcn
-            .fetch_with_fallback_to(&wscn.url_str("/w"), &wscn.url_str("/w"), start, end)
+            .fetch_via(&client(), &mock(&wscn, &wscn), start, end)
             .await
             .expect_err("direct failure must not silently retry Investing");
         assert!(!err.contains("investing:"), "got: {err}");
+        wscn.verify_and_clear();
     }
 }

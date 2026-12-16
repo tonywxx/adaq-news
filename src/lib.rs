@@ -23,7 +23,5 @@ pub use error::NewsError;
 pub use model::{Cursor, FetchResult, NewsItem};
 pub use poller::Poller;
 pub use source::NewsSource;
-pub use sources::registry::RunMode;
-pub use sources::{
-    Cailianpress, Eastmoney, FinancialJuice, Jin10, RssSource, Sina7x24, Tonghuashun,
-};
+pub use sources::registry::{FeedColor, RunMode};
+pub use sources::{Cailianpress, Eastmoney, FinancialJuice, FlashFeed, FlashSpec, RssSource};

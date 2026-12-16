@@ -23,8 +23,8 @@ impl NewsSource for MockSource {
         "Mock"
     }
     async fn fetch(&self, since: &Cursor) -> Result<FetchResult, adaq_news::error::NewsError> {
-        // Honour the cursor: only return items on the very first (empty) call.
-        if since.is_empty() {
+        // Honour the cursor: only return items on the very first call.
+        if *since == Cursor::Latest {
             Ok(FetchResult {
                 items: self.items.clone(),
                 next_cursor: self.next_cursor.clone(),
@@ -53,11 +53,11 @@ fn item(id: &str, content: &str) -> NewsItem {
 async fn poller_yields_items_then_respects_cursor() {
     let src = MockSource {
         items: vec![item("1", "hello"), item("2", "world")],
-        next_cursor: "c1".to_string(),
+        next_cursor: Cursor::Resume("c1".to_string()),
     };
     let mut poller = Poller::new().with_source(Box::new(src), std::time::Duration::from_secs(1));
 
-    // First sweep (since == "") returns everything the source offers.
+    // First sweep (`Cursor::Latest`) returns everything the source offers.
     let first = poller.poll_once().await;
     assert_eq!(first.len(), 2, "first sweep should yield both items");
     assert_eq!(first[0].id, "1");
@@ -77,7 +77,7 @@ async fn poller_backfill_window_allows_historical_items() {
     // (timestamp.is_none() is always accepted), so they appear on the first sweep.
     let src = MockSource {
         items: vec![item("a", "old news")],
-        next_cursor: "x".to_string(),
+        next_cursor: Cursor::Resume("x".to_string()),
     };
     let mut poller = Poller::new()
         .backfill(60)
@@ -105,7 +105,7 @@ impl NewsSource for SlowSource {
         tokio::time::sleep(self.delay).await;
         Ok(FetchResult {
             items: vec![item("s", "slow item")],
-            next_cursor: "done".to_string(),
+            next_cursor: Cursor::Resume("done".to_string()),
         })
     }
 }
@@ -133,4 +133,56 @@ async fn poller_fetches_sources_concurrently() {
         elapsed < std::time::Duration::from_millis(300),
         "sweep took {elapsed:?}; sources are fetched serially, not concurrently"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn throttling_honors_both_the_floor_and_a_longer_retry_after() {
+    use std::time::Duration;
+    struct Limited(u64);
+    #[async_trait]
+    impl NewsSource for Limited {
+        fn id(&self) -> &'static str {
+            "limited"
+        }
+        fn display_name(&self) -> &'static str {
+            "Limited"
+        }
+        async fn fetch(&self, _: &Cursor) -> Result<FetchResult, adaq_news::NewsError> {
+            Err(adaq_news::NewsError::RateLimited(Some(self.0)))
+        }
+    }
+    for retry in [2, 90] {
+        let mut poller =
+            Poller::new().with_source(Box::new(Limited(retry)), Duration::from_secs(60));
+        poller.poll_due(&[]).await;
+        assert_eq!(poller.health().next().unwrap().1.failures, 0);
+        poller.poll_due(&["limited"]).await;
+        tokio::time::advance(Duration::from_secs(60.max(retry) - 1)).await;
+        poller.poll_due(&["limited"]).await;
+        assert_eq!(poller.health().next().unwrap().1.failures, 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        poller.poll_due(&["limited"]).await;
+        assert_eq!(poller.health().next().unwrap().1.failures, 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_source_does_not_block_live_repoll_of_fast_source() {
+    use std::time::Duration;
+    let mut count = 0;
+    let poller = Poller::new()
+        .with_source(
+            Box::new(SlowSource {
+                delay: Duration::from_secs(60),
+            }),
+            Duration::from_secs(1),
+        )
+        .with_source(
+            Box::new(SlowSource {
+                delay: Duration::from_millis(10),
+            }),
+            Duration::from_secs(1),
+        );
+    let _ = tokio::time::timeout(Duration::from_secs(3), poller.run(|_| count += 1)).await;
+    assert_eq!(count, 3);
 }

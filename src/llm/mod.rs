@@ -8,14 +8,19 @@
 use reqwest::Client;
 
 /// The API compatibility a backend speaks.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ApiCompatibility {
+    /// The majority of configured gateways speak this one.
+    #[default]
     OpenAI,
     Anthropic,
 }
 
 /// A fully-resolved model endpoint we can send a request to.
-#[derive(Clone, Debug)]
+///
+/// `Default` is the empty endpoint the tests point at a local mock; production
+/// builds one from the resolved config.
+#[derive(Clone, Debug, Default)]
 pub struct Backend {
     pub compatibility: ApiCompatibility,
     pub url: String,

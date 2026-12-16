@@ -2,18 +2,30 @@
 //!
 //! Endpoint returns `var ajaxResult=<json>`; we read `LivesList[]`, each item
 //! carrying `digest`, `showtime`, `title`, `newsid`, `url_w`. Pagination is keyed
-//! by `MaxID`, advanced each call so pages stay disjoint.
+//! by `MaxID`, advanced each call so pages stay disjoint — which is why this
+//! source, alone, treats [`Cursor`] as an opaque string rather than a timestamp.
 
 use async_trait::async_trait;
-use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use reqwest::Client;
 
 use crate::error::NewsError;
 use crate::model::{Cursor, FetchResult, NewsItem};
 use crate::scrub::{self, ScrubSpec};
 use crate::source::NewsSource;
-use crate::sources::http::{get_text, shared_client};
-use crate::util::looks_like_json;
+use crate::sources::fetch::{self, BodyKind, LIBRARY_UA, Request};
+use crate::util::parse_beijing_time;
+
+const ENDPOINT: &str = "http://newsapi.eastmoney.com/kuaixun/v1/getlist_102_ajaxResult_50_1_";
+
+/// How to clean Eastmoney raw text: drop the `东方财富网M月D日讯，` dateline,
+/// any `【…】` blocks, and a trailing `（…）` attribution.
+const SCRUB: ScrubSpec = ScrubSpec {
+    dateline: Some(("东方财富网", "讯，")),
+    html: false,
+    brackets: true,
+    trailing_full_paren: true,
+    trailing_ascii_paren: false,
+};
 
 pub struct Eastmoney {
     client: Client,
@@ -22,18 +34,13 @@ pub struct Eastmoney {
 
 impl Eastmoney {
     pub fn new() -> Self {
-        Self {
-            client: shared_client(),
-            endpoint: ENDPOINT.to_string(),
-        }
+        Self::at(ENDPOINT.to_string())
     }
 
-    /// Point the source at a different endpoint (used by tests to hit a local
-    /// mock server).
-    #[cfg(test)]
-    fn with_endpoint(endpoint: String) -> Self {
+    /// Read from another endpoint — the seam tests use to hit a local mock.
+    pub fn at(endpoint: String) -> Self {
         Self {
-            client: shared_client(),
+            client: fetch::feed_client(),
             endpoint,
         }
     }
@@ -44,8 +51,6 @@ impl Default for Eastmoney {
         Self::new()
     }
 }
-
-const ENDPOINT: &str = "http://newsapi.eastmoney.com/kuaixun/v1/getlist_102_ajaxResult_50_1_";
 
 #[async_trait]
 impl NewsSource for Eastmoney {
@@ -58,68 +63,66 @@ impl NewsSource for Eastmoney {
     }
 
     async fn fetch(&self, since: &Cursor) -> Result<FetchResult, NewsError> {
-        let url = format!("{}{}.html", self.endpoint, since);
-
-        // Eastmoney expects our fixed UA; we don't check the status — a non-200
-        // just yields an unparseable body that `parse` rejects.
-        let (_status, _headers, body) =
-            get_text(&self.client, &url, "eastmoney", "adaq-news/0.1", None, None).await?;
+        // The `MaxID` slot sits in the path; an empty one asks for the first page.
+        let url = format!("{}{}.html", self.endpoint, since.token());
+        let body = fetch::get(Request {
+            client: &self.client,
+            url: &url,
+            source_id: self.id(),
+            ua: LIBRARY_UA,
+            referer: None,
+            accept: None,
+            kind: BodyKind::PrefixedJson("var ajaxResult="),
+        })
+        .await?;
         self.parse(since, &body)
     }
 }
 
 impl Eastmoney {
-    /// Parse an Eastmoney AJAX response into items. This is the pure,
-    /// network-free half of [`Eastmoney::fetch`]: it owns the `var ajaxResult=`
-    /// prefix strip, the JSON guard, and the item/cursor construction, so the
-    /// parsing logic is unit-testable without spinning up an HTTP mock.
-    fn parse(&self, since: &Cursor, body: &str) -> Result<FetchResult, NewsError> {
-        // Response is prefixed with `var ajaxResult=`; strip it before parsing.
-        let json = body.strip_prefix("var ajaxResult=").unwrap_or(body);
-        if !looks_like_json(json) {
-            return Err(NewsError::UnparseableBody);
-        }
-        let v: serde_json::Value = serde_json::from_str(json)?;
+    /// Parse an Eastmoney AJAX response into items. The pure, network-free half
+    /// of [`NewsSource::fetch`]: owns the `var ajaxResult=` strip, the JSON guard,
+    /// and the item/cursor construction, so it is unit-testable without an HTTP
+    /// mock.
+    pub fn parse(&self, since: &Cursor, body: &str) -> Result<FetchResult, NewsError> {
+        let v = BodyKind::PrefixedJson("var ajaxResult=").parse_json(body)?;
 
         let arr = v["LivesList"].as_array().cloned().unwrap_or_default();
-        let next_cursor = v["MaxID"].as_str().unwrap_or(since).to_string();
+        let next_cursor = match v["MaxID"].as_str().filter(|s| !s.trim().is_empty()) {
+            Some(page) => Cursor::Resume(page.to_string()),
+            None => since.clone(),
+        };
 
         let mut items = Vec::new();
         for node in arr {
-            let digest = match node["digest"].as_str() {
-                Some(s) if !s.is_empty() => s,
-                _ => continue,
+            let Some(digest) = node["digest"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
             };
             let content = scrub::apply(&SCRUB, digest);
-            let timestamp = parse_showtime(node["showtime"].as_str().unwrap_or(""));
-
+            if content.is_empty() {
+                continue;
+            }
             items.push(NewsItem {
-                id: node["newsid"].as_str().unwrap_or("").to_string(),
+                id: node["newsid"]
+                    .as_str()
+                    .filter(|id| !id.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{}:{content}", node["showtime"])),
                 source: self.id(),
                 content,
-                title: node["title"].as_str().map(str::to_owned),
-                timestamp,
+                title: node["title"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                // `showtime` is Beijing wall-clock with no offset suffix; the old
+                // local parse here assumed UTC and shifted every item by 8h.
+                timestamp: parse_beijing_time(node["showtime"].as_str().unwrap_or("")),
                 url: node["url_w"].as_str().map(str::to_owned),
             });
         }
 
         Ok(FetchResult { items, next_cursor })
     }
-}
-
-/// How to clean Eastmoney raw text: drop the `东方财富网M月D日讯，` dateline,
-/// any `【…】` blocks, and a trailing `（…）` attribution.
-const SCRUB: ScrubSpec = ScrubSpec {
-    dateline: Some(("东方财富网", "讯，")),
-    html: false,
-    brackets: true,
-    trailing_full_paren: true,
-    trailing_ascii_paren: false,
-};
-
-fn parse_showtime(s: &str) -> Option<DateTime<Utc>> {
-    let naive = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").ok()?;
-    Some(Utc.from_utc_datetime(&naive))
 }
 
 #[cfg(test)]
@@ -133,7 +136,7 @@ mod tests {
     ],"MaxID":"page2"}"#;
 
     fn source(server: &Server) -> Eastmoney {
-        Eastmoney::with_endpoint(server.url_str("/kuaixun/"))
+        Eastmoney::at(server.url_str("/kuaixun/"))
     }
 
     #[tokio::test]
@@ -144,26 +147,52 @@ mod tests {
                 .times(1)
                 .respond_with(status_code(200).body(BODY.to_string())),
         );
-        let src = source(&server);
 
-        let fr = src.fetch(&"1".to_string()).await.expect("fetch succeeds");
+        let fr = source(&server)
+            .fetch(&Cursor::Resume("1".into()))
+            .await
+            .expect("fetch succeeds");
         assert_eq!(fr.items.len(), 2);
         // Dateline stripped, brackets stripped, trailing attribution peeled.
         assert_eq!(fr.items[0].content, "市场高开。");
         assert_eq!(fr.items[1].content, "A股放量上涨");
+        // An empty title is absent, not Some("").
+        assert_eq!(fr.items[1].title, None);
         // Cursor comes from MaxID.
-        assert_eq!(fr.next_cursor, "page2");
+        assert_eq!(fr.next_cursor, Cursor::Resume("page2".into()));
     }
 
     #[test]
     fn parse_works_without_network() {
         // The pure parse path needs no HTTP mock — it only interprets the body.
         let src = Eastmoney::new();
-        let fr = src.parse(&"1".to_string(), BODY).expect("parse");
+        let fr = src.parse(&Cursor::Resume("1".into()), BODY).expect("parse");
         assert_eq!(fr.items.len(), 2);
         assert_eq!(fr.items[0].content, "市场高开。");
-        assert_eq!(fr.items[1].content, "A股放量上涨");
-        assert_eq!(fr.next_cursor, "page2");
+        assert_eq!(fr.next_cursor, Cursor::Resume("page2".into()));
+    }
+
+    #[test]
+    fn showtime_is_beijing_wall_clock() {
+        let src = Eastmoney::new();
+        let fr = src.parse(&Cursor::Resume("1".into()), BODY).expect("parse");
+        assert_eq!(
+            fr.items[0]
+                .timestamp
+                .expect("timestamp")
+                .to_rfc3339()
+                .as_str(),
+            "2026-08-17T00:00:00+00:00"
+        );
+    }
+
+    #[test]
+    fn a_missing_maxid_keeps_the_incoming_cursor() {
+        let src = Eastmoney::new();
+        let body = r#"var ajaxResult={"LivesList":[]}"#;
+        let since = Cursor::Resume("keep".into());
+        let fr = src.parse(&since, body).expect("parse");
+        assert_eq!(fr.next_cursor, since);
     }
 
     #[tokio::test]
@@ -174,10 +203,9 @@ mod tests {
                 .times(1)
                 .respond_with(status_code(200).body("<html>WAF block</html>".to_string())),
         );
-        let src = source(&server);
 
-        let err = src
-            .fetch(&String::new())
+        let err = source(&server)
+            .fetch(&Cursor::Latest)
             .await
             .expect_err("HTML must error");
         assert!(matches!(err, NewsError::UnparseableBody), "got {err:?}");
@@ -195,9 +223,11 @@ mod tests {
                 .times(1)
                 .respond_with(status_code(200).body(body.to_string())),
         );
-        let src = source(&server);
 
-        let fr = src.fetch(&String::new()).await.expect("fetch succeeds");
+        let fr = source(&server)
+            .fetch(&Cursor::Latest)
+            .await
+            .expect("fetch succeeds");
         assert_eq!(fr.items.len(), 1);
         assert_eq!(fr.items[0].content, "keep me");
     }

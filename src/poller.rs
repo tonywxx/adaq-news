@@ -1,9 +1,12 @@
 //! The [`Poller`] — drives one or more [`NewsSource`]s on intervals and yields
 //! only items newer than the cursor and inside the backfill window.
 //!
-//! Sources whose interval has elapsed in a tick are fetched **concurrently**
-//! (as ADR-0001 intends), so a slow source — e.g. FinancialJuice backing off
-//! 30–90s — no longer stalls the rest of the batch.
+//! Each live source has one future that sleeps until its own deadline and
+//! fetches once. Completion reschedules that source independently.
+//!
+//! The poller is also the *only* owner of "how far back does a fresh session
+//! announce": a source reports its own newest items, and [`Poller::backfill`]
+//! decides which of them are in the window.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,19 +19,31 @@ use crate::error::NewsError;
 use crate::model::{Cursor, FetchResult, NewsItem};
 use crate::source::NewsSource;
 
+/// Most recent observation for one registered news source.
+#[derive(Clone, Default, Debug)]
+pub struct SourceHealth {
+    pub latency: Option<Duration>,
+    pub last_success: Option<DateTime<Utc>>,
+    pub failures: u64,
+    pub error: Option<String>,
+}
+
 struct Entry {
     source: Arc<dyn NewsSource>,
     interval: Duration,
     cursor: Cursor,
     next_run: Instant,
     warned: bool,
+    health: SourceHealth,
 }
 
 /// A per-source fetch-error observer, invoked at most once per source.
 type ErrorObserver = dyn Fn(&'static str, &NewsError) + Send + Sync;
 
 /// A per-source progress observer, invoked right before each source is fetched
-/// so the UI can show which source is currently being pulled.
+/// so the UI can show which source is currently being pulled. Both observers are
+/// handed the source *id*, never its display name: the caller resolves labels, so
+/// one callback cannot receive `"sina"` while the other receives `"新浪7x24"`.
 type ProgressObserver = dyn Fn(&'static str) + Send + Sync;
 
 /// Drives news sources on a schedule.
@@ -42,17 +57,23 @@ pub struct Poller {
     /// Called once per source on the first fetch error (so the caller decides
     /// whether — and how — to surface it; the library never prints).
     on_error: Option<Box<ErrorObserver>>,
-    /// Called right before each source is fetched, with the source's display
-    /// name, so the caller can surface progress (e.g. "获取 X 数据…").
+    /// Called right before each source is fetched, with its id, so the caller can
+    /// surface progress (e.g. "获取 金十数据 数据…").
     on_progress: Option<Arc<ProgressObserver>>,
 }
 
 impl Poller {
     /// Create a poller that announces only items arriving after startup.
     pub fn new() -> Self {
+        Self::with_clock(Utc::now())
+    }
+
+    /// As [`Poller::new`], but starting from an explicit session time. Tests use
+    /// this to pin the backfill window instead of racing the wall clock.
+    pub fn with_clock(start_time: DateTime<Utc>) -> Self {
         Self {
             entries: Vec::new(),
-            start_time: Utc::now(),
+            start_time,
             on_error: None,
             on_progress: None,
         }
@@ -68,8 +89,8 @@ impl Poller {
         self
     }
 
-    /// Invoke `handler` with each source's display name right before it is
-    /// fetched (called once per source per sweep). Default: silent.
+    /// Invoke `handler` with each source's id right before it is fetched (called
+    /// once per source per sweep). Default: silent.
     pub fn on_progress(mut self, handler: impl Fn(&'static str) + Send + Sync + 'static) -> Self {
         self.on_progress = Some(Arc::new(handler));
         self
@@ -87,9 +108,10 @@ impl Poller {
         self.entries.push(Entry {
             source: Arc::from(source),
             interval,
-            cursor: String::new(),
+            cursor: Cursor::default(),
             next_run: Instant::now(),
             warned: false,
+            health: SourceHealth::default(),
         });
         self
     }
@@ -97,13 +119,49 @@ impl Poller {
     /// Fetch once from every source concurrently, returning the items that are
     /// new (inside the backfill window and newer than the stored cursor).
     pub async fn poll_once(&mut self) -> Vec<NewsItem> {
+        self.poll_timed()
+            .await
+            .into_iter()
+            .map(|(_, item)| item)
+            .collect()
+    }
+
+    /// A single sweep with the local completion time of each source batch.
+    pub async fn poll_timed(&mut self) -> Vec<(DateTime<Utc>, NewsItem)> {
+        self.sweep(None).await
+    }
+
+    /// Fetch only selected sources whose interval and retry delay have elapsed.
+    pub async fn poll_due(&mut self, ids: &[&str]) -> Vec<NewsItem> {
+        self.sweep(Some(ids))
+            .await
+            .into_iter()
+            .map(|(_, item)| item)
+            .collect()
+    }
+
+    /// Read the current health of each source without making requests.
+    pub fn health(&self) -> impl Iterator<Item = (&'static str, &SourceHealth)> {
+        self.entries.iter().map(|e| (e.source.id(), &e.health))
+    }
+
+    async fn sweep(&mut self, selected: Option<&[&str]>) -> Vec<(DateTime<Utc>, NewsItem)> {
         let mut futs = FuturesUnordered::new();
-        for i in 0..self.entries.len() {
-            futs.push(self.fetch_future(i));
+        for (i, e) in self.entries.iter().enumerate() {
+            if selected
+                .is_none_or(|ids| ids.contains(&e.source.id()) && e.next_run <= Instant::now())
+            {
+                futs.push(self.fetch_future(i, None));
+            }
         }
         let mut out = Vec::new();
-        while let Some((i, result)) = futs.next().await {
-            out.extend(self.apply_result(i, result));
+        while let Some((i, latency, result)) = futs.next().await {
+            let received = Utc::now();
+            out.extend(
+                self.apply_result(i, latency, result)
+                    .into_iter()
+                    .map(|item| (received, item)),
+            );
         }
         out
     }
@@ -114,29 +172,15 @@ impl Poller {
     where
         F: FnMut(NewsItem) + Send,
     {
-        loop {
-            let target = match self.entries.iter().map(|e| e.next_run).min() {
-                Some(t) => t,
-                None => return,
-            };
-            let now = Instant::now();
-            if target > now {
-                tokio::time::sleep_until(target).await;
+        let mut futs = FuturesUnordered::new();
+        for (i, entry) in self.entries.iter().enumerate() {
+            futs.push(self.fetch_future(i, Some(entry.next_run)));
+        }
+        while let Some((i, latency, result)) = futs.next().await {
+            for item in self.apply_result(i, latency, result) {
+                handler(item);
             }
-            // Run every source whose interval has elapsed this tick, in parallel,
-            // then hand each completed batch to the handler as it lands.
-            let due: Vec<usize> = (0..self.entries.len())
-                .filter(|&i| self.entries[i].next_run <= Instant::now())
-                .collect();
-            let mut futs = FuturesUnordered::new();
-            for i in due {
-                futs.push(self.fetch_future(i));
-            }
-            while let Some((i, result)) = futs.next().await {
-                for item in self.apply_result(i, result) {
-                    handler(item);
-                }
-            }
+            futs.push(self.fetch_future(i, Some(self.entries[i].next_run)));
         }
     }
 
@@ -147,48 +191,62 @@ impl Poller {
     fn fetch_future(
         &self,
         i: usize,
-    ) -> impl futures::Future<Output = (usize, Result<FetchResult, NewsError>)> + Send + use<> {
+        deadline: Option<Instant>,
+    ) -> impl futures::Future<Output = (usize, Duration, Result<FetchResult, NewsError>)> + Send + use<>
+    {
         let since = self.entries[i].cursor.clone();
         let source = Arc::clone(&self.entries[i].source);
         let on_progress = self.on_progress.clone();
         async move {
+            if let Some(deadline) = deadline {
+                tokio::time::sleep_until(deadline).await;
+            }
+            let started = Instant::now();
             if let Some(cb) = &on_progress {
-                cb(source.display_name());
+                cb(source.id());
             }
             let result = source.fetch(&since).await;
-            (i, result)
+            (i, started.elapsed(), result)
         }
     }
 
     /// Apply one fetch result back to the entry: advance the cursor, schedule
     /// the next run (backing off on rate limits), warn once on error, and keep
     /// only items inside the backfill window.
-    fn apply_result(&mut self, i: usize, result: Result<FetchResult, NewsError>) -> Vec<NewsItem> {
-        self.entries[i].next_run = Instant::now() + self.entries[i].interval;
+    fn apply_result(
+        &mut self,
+        i: usize,
+        latency: Duration,
+        result: Result<FetchResult, NewsError>,
+    ) -> Vec<NewsItem> {
+        let entry = &mut self.entries[i];
+        entry.health.latency = Some(latency);
+        let mut delay = entry.interval;
+        if let Err(NewsError::RateLimited(after)) = &result {
+            delay = delay.max(Duration::from_secs(after.unwrap_or(0).max(10)));
+        }
+        let now = Instant::now();
+        entry.next_run = now
+            .checked_add(delay)
+            .unwrap_or_else(|| now + Duration::from_secs(86400));
 
         match result {
             Ok(fr) => {
-                self.entries[i].cursor = fr.next_cursor;
+                entry.health.error = None;
+                entry.health.last_success = Some(Utc::now());
+                entry.cursor = fr.next_cursor;
                 fr.items
                     .into_iter()
                     .filter(|it| it.timestamp.is_none_or(|ts| ts >= self.start_time))
                     .collect()
             }
             Err(e) => {
-                // Rate-limited: back off by the server's Retry-After (or the
-                // source interval) instead of hammering the endpoint, so the
-                // next attempt is more likely to succeed.
-                if let NewsError::RateLimited(after) = &e {
-                    let backoff = after
-                        .map(Duration::from_secs)
-                        .unwrap_or(self.entries[i].interval);
-                    self.entries[i].next_run =
-                        Instant::now() + backoff.max(Duration::from_secs(10));
-                }
-                if !self.entries[i].warned {
-                    self.entries[i].warned = true;
+                entry.health.failures += 1;
+                entry.health.error = Some(e.to_string());
+                if !entry.warned {
+                    entry.warned = true;
                     if let Some(on_error) = &self.on_error {
-                        on_error(self.entries[i].source.id(), &e);
+                        on_error(entry.source.id(), &e);
                     }
                 }
                 Vec::new()

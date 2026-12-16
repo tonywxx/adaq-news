@@ -3,13 +3,23 @@
 //! attribution.
 //!
 //! Each source declares *what* to clean as a declarative [`ScrubSpec`] (kept
-//! next to the source that owns it); this module is the pure executor that
-//! knows *how*. No per-source string literals live here.
+//! next to the source that owns it, or in the [`FlashSpec`](crate::sources::flash::FlashSpec)
+//! a flash feed points at); this module is the pure executor that knows *how*. No
+//! per-source string literals live here.
+//!
+//! **The grammar is Chinese-specific.** `月`/`日` datelines, `【】` markers, and
+//! full-width parentheses are hard-coded, so a recipe here is a *Chinese* news-body
+//! recipe — the English feeds pass through [`strip_html`] only. Extending it to
+//! another script means new steps, not just a new [`ScrubSpec`] value.
 
 /// Declarative recipe for cleaning one source's raw text. Co-located with the
 /// owning source rather than buried in an imperative `scrub_*` fn, so the
 /// "which dateline / which steps" knowledge sits in one obvious place and this
 /// module stays a pure executor.
+///
+/// A spec is applied by the adapter that owns it, before a [`NewsItem`](crate::NewsItem) is
+/// assembled — so [`NewsItem::content`](crate::NewsItem::content) is scrubbed by
+/// construction, and a caller cannot hand raw text to the LLM by accident.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScrubSpec {
     /// If `Some((prefix, suffix))`, strip a leading `<prefix><M>月<D>日<suffix>`
@@ -48,8 +58,8 @@ pub fn apply(spec: &ScrubSpec, raw: &str) -> String {
     s
 }
 
-/// Remove a leading dateline of the form `<PREFIX><M>月<D>日<SUFFIX>` where M/D are
-/// digits, e.g. `财联社8月17日电，` or `东方财富网17日讯，`.
+/// Remove a leading Chinese dateline of the form `<PREFIX><M>月<D>日<SUFFIX>`
+/// where M/D are digits, e.g. `财联社8月17日电，` or `东方财富网17日讯，`.
 pub fn strip_dateline(text: &str, prefix: &str, suffix: &str) -> String {
     let Some(rest) = text.strip_prefix(prefix) else {
         return text.to_owned();

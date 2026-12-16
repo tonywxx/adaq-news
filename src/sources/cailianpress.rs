@@ -17,13 +17,10 @@ use crate::model::{Cursor, FetchResult, NewsItem};
 use crate::scrub::{self, ScrubSpec};
 use crate::source::NewsSource;
 use crate::sources::dedup::keep_newer;
-use crate::sources::http::{CHROME_UA, get_text, shared_client};
-use crate::util::looks_like_json;
+use crate::sources::fetch::{self, ACCEPT_JSON, BodyKind, CHROME_UA, Request};
 
-pub struct Cailianpress {
-    client: Client,
-    endpoint: String,
-}
+const ENDPOINT: &str = "https://www.cls.cn/nodeapi/updateTelegraphList?app=CailianpressWeb&category=\
+&hasFirstVipArticle=1&os=web&rn=20&subscribedColumnIds=&sv=7.7.5&";
 
 /// How to clean Cailianpress raw text: drop the `财联社M月D日电，` dateline and
 /// any `【…】` blocks.
@@ -35,20 +32,20 @@ const SCRUB: ScrubSpec = ScrubSpec {
     trailing_ascii_paren: false,
 };
 
+pub struct Cailianpress {
+    client: Client,
+    endpoint: String,
+}
+
 impl Cailianpress {
     pub fn new() -> Self {
-        Self {
-            client: shared_client(),
-            endpoint: ENDPOINT.to_string(),
-        }
+        Self::at(ENDPOINT.to_string())
     }
 
-    /// Point the source at a different endpoint (used by tests to hit a local
-    /// mock server).
-    #[cfg(test)]
-    fn with_endpoint(endpoint: String) -> Self {
+    /// Read from another endpoint — the seam tests use to hit a local mock.
+    pub fn at(endpoint: String) -> Self {
         Self {
-            client: shared_client(),
+            client: fetch::feed_client(),
             endpoint,
         }
     }
@@ -59,9 +56,6 @@ impl Default for Cailianpress {
         Self::new()
     }
 }
-
-const ENDPOINT: &str = "https://www.cls.cn/nodeapi/updateTelegraphList?app=CailianpressWeb&category=\
-&hasFirstVipArticle=1&os=web&rn=20&subscribedColumnIds=&sv=7.7.5&";
 
 #[async_trait]
 impl NewsSource for Cailianpress {
@@ -74,32 +68,54 @@ impl NewsSource for Cailianpress {
     }
 
     async fn fetch(&self, since: &Cursor) -> Result<FetchResult, NewsError> {
-        // Empty cursor → "most recent available" → use now as the lower bound so we
-        // only ever see items strictly newer than startup.
-        let sent = if since.is_empty() {
-            Utc::now().timestamp()
+        // Unlike the other flash feeds, Cailianpress takes the cursor *in the
+        // request*, so an absent position has to be answered here: `LastTime`
+        // wants a unix second, and "newest available" is now.
+        let lower_bound = since
+            .unix_seconds()
+            .unwrap_or_else(|| Utc::now().timestamp());
+        // The upstream bound is exclusive, so re-read the boundary second.
+        let lower_bound = if since.token().contains(':') {
+            lower_bound.saturating_sub(1)
         } else {
-            since
-                .parse::<i64>()
-                .unwrap_or_else(|_| Utc::now().timestamp())
+            lower_bound
         };
-        let url = format!("{}lastTime={sent}", self.endpoint);
+        let url = format!("{}lastTime={lower_bound}", self.endpoint);
 
         // Cailianpress wants a browser UA plus referer/accept json so it answers
         // with JSON rather than a WAF page.
-        let (_status, _headers, body) = get_text(
-            &self.client,
-            &url,
-            "cailianpress",
-            CHROME_UA,
-            Some("https://www.cls.cn/telegraph"),
-            Some("application/json, text/plain, */*"),
-        )
+        let body = fetch::get(Request {
+            client: &self.client,
+            url: &url,
+            source_id: self.id(),
+            ua: CHROME_UA,
+            referer: Some("https://www.cls.cn/telegraph"),
+            accept: Some(ACCEPT_JSON),
+            kind: BodyKind::Json,
+        })
         .await?;
-        if !looks_like_json(&body) {
-            return Err(NewsError::UnparseableBody);
+        if since.unix_seconds().is_some() {
+            self.parse_since(since, &body)
+        } else {
+            self.parse(lower_bound, &body)
         }
-        let v: serde_json::Value = serde_json::from_str(&body)?;
+    }
+}
+
+impl Cailianpress {
+    /// Parse a Cailianpress response into items. The pure, network-free half of
+    /// [`NewsSource::fetch`]: owns the `update_num` short-circuit, the JSON guard,
+    /// and the item/cursor construction.
+    ///
+    /// `lower_bound` is the unix second the request asked the endpoint to cut at,
+    /// which for this source *is* the cursor: it never advances backwards, so a
+    /// read that found nothing new resumes from the same bound.
+    pub fn parse(&self, lower_bound: i64, body: &str) -> Result<FetchResult, NewsError> {
+        self.parse_since(&Cursor::Resume(lower_bound.to_string()), body)
+    }
+
+    fn parse_since(&self, since: &Cursor, body: &str) -> Result<FetchResult, NewsError> {
+        let v = BodyKind::Json.parse_json(body)?;
 
         if v["data"]["update_num"].as_i64().unwrap_or(0) == 0 {
             return Ok(FetchResult {
@@ -108,34 +124,38 @@ impl NewsSource for Cailianpress {
             });
         }
 
-        let mut all = Vec::new();
-        if let Some(arr) = v["data"]["roll_data"].as_array() {
-            for node in arr {
-                let ctime = node["ctime"].as_i64().unwrap_or(0);
-                if ctime == 0 {
-                    // Unparseable timestamp → cannot dedup; drop it.
-                    continue;
-                }
-                let raw = match node["content"].as_str() {
-                    Some(s) if !s.is_empty() => s,
-                    _ => continue,
-                };
-                let content = scrub::apply(&SCRUB, raw);
-                all.push(NewsItem {
-                    id: ctime.to_string(),
-                    source: self.id(),
-                    content,
-                    title: None,
-                    timestamp: Some(DateTime::from_timestamp(ctime, 0).unwrap_or_else(Utc::now)),
-                    url: None,
-                });
+        let nodes = v["data"]["roll_data"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let mut all = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            // Several stories may share a publication second.
+            let Some(ctime) = node["ctime"].as_i64().filter(|c| *c > 0) else {
+                continue;
+            };
+            let Some(raw) = node["content"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let content = scrub::apply(&SCRUB, raw);
+            if content.is_empty() {
+                continue;
             }
+            all.push(NewsItem {
+                id: match &node["id"] {
+                    serde_json::Value::String(id) if !id.trim().is_empty() => id.clone(),
+                    serde_json::Value::Number(id) => id.to_string(),
+                    _ => format!("{ctime}:{content}"),
+                },
+                source: self.id(),
+                content,
+                title: None,
+                timestamp: DateTime::from_timestamp(ctime, 0),
+                url: None,
+            });
         }
 
-        // Keep only items strictly newer than `sent` (no duplicates), advancing
-        // the cursor to the newest ctime seen.
-        let (items, next_cursor) = keep_newer(all, sent);
-        Ok(FetchResult { items, next_cursor })
+        Ok(keep_newer(all, since))
     }
 }
 
@@ -147,11 +167,12 @@ mod tests {
     const BODY: &str = r#"{"data":{"update_num":2,"roll_data":[
         {"ctime":1787202060,"content":"财联社8月17日电，央行今日开展逆回购操作。"},
         {"ctime":0,"content":"no timestamp, dropped"},
-        {"ctime":1787202061,"content":"【快讯】美债收益率下行"}
+        {"ctime":1787202061,"content":"【快讯】美债收益率下行"},
+        {"ctime":1787202062,"content":"财联社8月17日电，【公告】"}
     ]}}"#;
 
     fn source(server: &Server) -> Cailianpress {
-        Cailianpress::with_endpoint(server.url_str("/telegraph?"))
+        Cailianpress::at(server.url_str("/telegraph?"))
     }
 
     #[tokio::test]
@@ -162,16 +183,53 @@ mod tests {
                 .times(1..)
                 .respond_with(status_code(200).body(BODY.to_string())),
         );
-        let src = source(&server);
 
-        // Empty cursor → lower bound = now; both items are in the future
-        // relative to real "now" in 2026-08-17? No: ctime 1787202060 is
-        // 2026-08-17T07:41:00Z. Use an explicit cursor far in the past instead.
-        let fr = src.fetch(&"0".to_string()).await.expect("fetch succeeds");
-        assert_eq!(fr.items.len(), 2, "no-timestamp item must be dropped");
+        let fr = source(&server)
+            .fetch(&Cursor::Resume("0".into()))
+            .await
+            .expect("fetch succeeds");
+        // ctime 0 dropped; a body that scrubs to nothing dropped.
+        assert_eq!(fr.items.len(), 2);
         assert_eq!(fr.items[0].content, "央行今日开展逆回购操作。");
         assert_eq!(fr.items[1].content, "美债收益率下行");
-        assert_eq!(fr.next_cursor, "1787202061");
+        assert_eq!(fr.next_cursor.unix_seconds(), Some(1787202061));
+    }
+
+    #[tokio::test]
+    async fn latest_bounds_at_now_and_holds_the_cursor_still() {
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(any())
+                .times(1)
+                .respond_with(status_code(200).body(BODY.to_string())),
+        );
+        // Every fixture ctime predates the test clock, so a `Latest` read bounded
+        // at now yields nothing — and must not invent a bogus resume position.
+        let fr = source(&server)
+            .fetch(&Cursor::Latest)
+            .await
+            .expect("fetch succeeds");
+        assert!(fr.items.is_empty());
+        // Bounded at now, so it resumes from now — not from a bogus epoch.
+        assert!(
+            matches!(fr.next_cursor, Cursor::Resume(_)),
+            "{:?}",
+            fr.next_cursor
+        );
+    }
+
+    #[tokio::test]
+    async fn no_updates_short_circuits_without_moving_the_cursor() {
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(any())
+                .times(1)
+                .respond_with(status_code(200).body(r#"{"data":{"update_num":0}}"#.to_string())),
+        );
+        let since = Cursor::Resume("1787202060".into());
+        let fr = source(&server).fetch(&since).await.expect("fetch succeeds");
+        assert!(fr.items.is_empty());
+        assert_eq!(fr.next_cursor, since);
     }
 
     #[tokio::test]
@@ -182,10 +240,9 @@ mod tests {
                 .times(1)
                 .respond_with(status_code(200).body("<html>challenge</html>".to_string())),
         );
-        let src = source(&server);
 
-        let err = src
-            .fetch(&String::new())
+        let err = source(&server)
+            .fetch(&Cursor::Latest)
             .await
             .expect_err("HTML must error");
         assert!(matches!(err, NewsError::UnparseableBody), "got {err:?}");

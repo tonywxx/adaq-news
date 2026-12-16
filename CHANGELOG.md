@@ -1,13 +1,92 @@
-# Changelog
-
-All notable changes to this project are documented in this file.
-
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
-
 ## [Unreleased]
 
 ### Changed
+
+- **Default news selection.** Live, Once and the Chinese TUI now use Eastmoney, FinancialJuice and Sina 7x24. In the source picker, press `d` to preview this selection and Enter to save. Existing saved sources and calendar choices remain in effect.
+- Investing calendar queries now follow pagination cursors to include recent and upcoming releases beyond the first page.
+- **One fetch seam for every HTTP read.** `sources/http.rs` and `sources/pipeline.rs`
+  are replaced by `sources/fetch.rs`, which now owns the request headers, the client
+  timeouts, the `Retry-After` parsing, the anti-bot-body check, and rate-limit retry.
+  Previously the RSS sources mapped 429/503 to `RateLimited` while the Chinese flash
+  sources and the calendar mapped it to `UpstreamStatus` (or ignored status entirely),
+  and three different HTTP clients carried three different timeouts — including one
+  with none. The calendar reads through the same seam as the news sources.
+- **The three Chinese flash sources collapse into one adapter.** `sina7x24.rs`,
+  `jin10.rs` and `tonghuashun.rs` are replaced by `sources/flash.rs`: a `FlashSpec`
+  row (endpoint, item path, field mapping, scrub recipe) plus one `FlashFeed`
+  implementation, the shape `RssSource` already used. Their ~150 lines of identical
+  boilerplate, five copies of the WAF guard, and five cursor-decode sites are gone;
+  identity and presentation come from the registry row, so a source's id is written
+  once.
+- **`SourceSpec` is data.** `build: fn() -> Box<dyn NewsSource>` becomes a `Feed`
+  enum, and the three-letter tag and colour the TUI renders join the table
+  (`registry::source_tag`), replacing two lookup tables in `tui/draw.rs` and eight
+  `build_*` wrappers.
+- **`Cursor` says what it means.** It is now `Cursor::Latest | Cursor::Resume(token)`
+  instead of a `String` whose empty value was documented to mean "start at the newest"
+  while five of six sources decoded it to the unix epoch. The dedup bound and the
+  backfill window now have one owner each (`dedup::keep_newer`, `Poller`).
+- **`NewsError` no longer names its transport.** `Http(String, reqwest::Error)`
+  carries a message string, so `reqwest` is out of the public interface — which
+  `NewsSource`'s own docs had already promised.
+- **`Poller`'s observers are consistent.** `on_progress` received a display name while
+  `on_error` received an id; both now receive the id and callers resolve labels
+  through the registry.
+- **Eastmoney timestamps are read as Beijing time.** `showtime` was parsed as UTC,
+  shifting every Eastmoney item eight hours early relative to the other Chinese feeds,
+  which read the same format as Beijing wall-clock.
+- **The TUI is a reducer.** `TuiEvent` → `App::reduce` → `Vec<Command>`; speaking,
+  writing the config, and spawning background work happen in `perform`, not inside a
+  key handler. The picker, the news list, the calendar table, and the detail pane move
+  into `tui/{picker,news_store,calendar_store,detail_store}.rs` as internal slices with
+  their own tests. `news_mode` is now `Option<RunMode>`: a hand-picked source set no
+  longer leaves `n` resuming from a preset the user was never on. The four store modules
+  that were sitting unwired are these slices now, and the picker's cursor clamps like
+  every other list instead of wrapping. `draw` now takes `&App`: the renderer lays out
+  a copy of each list's cursor, which is equivalent here because the selection is the
+  only thing that moves the viewport.
+- **`cli_config::resolve` is a function, not an exit.** It returns `Result`, and the
+  CLI decides to print and exit(2) at the top of `main`. Every schema section is
+  destructured, so adding a config key is a compile error until `resolve` says how it
+  resolves — previously a field could be added to `[general]`, parse fine, and be
+  never read.
+- **One calendar provider per concept.** `[tui].calendar_source` used to be an
+  independent key that silently outranked `[calendar].source`, so setting the latter
+  changed the CLI and not the TUI. Precedence is now ranked in `resolve`: the picker's
+  memory, then `--calendar-source` / `[calendar].source`, then the startup language.
+- **The economic calendar retries a throttle before falling back.** A 429/503 now
+  gets one more attempt at the same provider, waiting by `Retry-After` but capped at
+  3s — previously it fell through to Wallstreetcn on the first throttle. The retry
+  helper is shared with the news sources, and takes the backoff as a function because
+  a background poll can honour a long `Retry-After` while a startup banner cannot.
+- **`CliOverrides` is the clap argument set.** `Cli` flattens it instead of
+  mirroring its 14 fields, so the 19-line hand-written `Cli → CliOverrides` copy is
+  gone and a flag can no longer drift from the value the resolver reads. Presence
+  flags are plain `bool`s; `resolve` treats `false` as "not given" so the config
+  file still wins. Adding an option is now one field in `CliOverrides` plus one key
+  in a `[section]`, and `resolve`'s exhaustive destructuring makes skipping either a
+  compile error.
+- **`--calendar-source` rejects an unknown provider.** It was an `Option<String>`
+  parsed with `and_then`, so `--calendar-source bogus` silently fell through to the
+  config — while `--say-mode` went through clap's `value_enum` and errored. Both
+  flags now go through clap and fail with the accepted values listed. (A misspelled
+  `[calendar].source` *in the file* still falls back to the default, as before.)
+- **Unknown config keys are an error.** Every `[section]` gets
+  `#[serde(deny_unknown_fields)]`, so a typo in `adaq-news.toml` is reported instead of
+  ignored.
+- **`should_translate` becomes `enrichment::plan`.** The "only English sources are
+  translated, and translation is what you do instead of analysis unless asked for both"
+  rule was re-implemented in `present()` (via `cli_config`) and in `load_detail()` (via
+  the cache); it is one function now, and the detail pane takes the resulting `Plan`
+  rather than deriving its own loading state.
+- **One keybinding table, not two.** The help overlay's English and Chinese lists had
+  to be edited in lockstep and already disagreed on a key name (`Enter / Space` vs
+  `Enter / 空格`). `i18n::HELP` is now a single `(key, en, zh)` table — keys are not
+  localisable, only descriptions are — and `I18n::help_lines` projects the column.
+- **Library surface:** `Jin10`, `Sina7x24` and `Tonghuashun` are no longer exported
+  types; `FlashFeed`/`FlashSpec` and `registry::FeedColor` are. `RunMode` gains
+  `RunMode::ALL`, and `ids_for_mode` returns `&'static [&'static str]` — reading a
+  preset's ids no longer constructs its adapters first.
 
 - **Poller fetches due sources concurrently.** `Poller::poll_once` and `Poller::run`
   now drive due sources through a `FuturesUnordered` instead of awaiting them one
@@ -16,7 +95,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Public interface unchanged.
 - **`NewsSource` interface no longer leaks `reqwest::Client`.** `fetch(&self, since)`
   drops the transport parameter; sources construct their own client via
-  `http::shared_client()`. Mock sources in tests no longer need to accept an unused
+  `fetch::feed_client()`. Mock sources in tests no longer need to accept an unused
   client.
 - **Library config split from CLI config.** The library's `config` module was
   removed; `RunMode` moved into `sources/registry.rs`. TTS/LLM settings
@@ -41,29 +120,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Economic calendar.** New `adaq_news::calendar` module with `CalendarEvent`
-  and `CalendarSource` (`Investing` / `Wallstreetcn`). Investing.com sits behind
-  Cloudflare and **auto-falls back** to Wall Street CN on failure (one-line
-  notice, no crash). CLI gains `--calendar` (print the past-week window and
-  exit) and `--calendar-source <investing|wallstreetcn>` plus a `[calendar]`
-  config section (`source`, `days`). Every launch prints a past-week calendar
-  banner before any news output.
-- **Interactive TUI (`adaq-news tui`).** A ratatui + crossterm app with a
-  *Calendar* tab (same past-week feed) and a *News* tab (source list + detail
-  pane with translation/analysis). Multi-language (English default, `l` to
-  toggle EN/中文; `h` help, `r` refresh), runtime toggles for
-  analysis/translate/speech (`a`/`t`/`s`), and source switching (`n` news,
-  `c` calendar). The language toggle also drives the data sources: **English →
-  English news sources + Investing.com calendar; Chinese → all news sources +
-  Wall Street CN calendar** (still overridable with `n` / `c`). TUI startup
-  settings are configurable via a new `[tui]` config section
-  (`default_language`, `default_tab`). Reads the same `[calendar]` / `[run]` /
-  `[general]` config and CLI overrides as the rest of the CLI.
-- `sources/jin10.rs`, `sources/sina7x24.rs`, `sources/tonghuashun.rs` with
-  httptest coverage.
-- `util::parse_beijing_time` for the `YYYY-MM-DD HH:MM:SS` +08:00 timestamps.
-- `scrub::extract_trailing_ascii_paren` for half-width `(…)` attribution
-  (Tonghuashun mixes both bracket widths).
+- 123 tests (47 → 170). Every source adapter is driven against an `httptest` mock
+  through its own endpoint seam, the TUI's transition table is asserted with no
+  terminal, and the config file search order is a pure function.
+- Four render tests drive the real `draw` through `ratatui`'s `TestBackend` and assert
+  the news list, the calendar table, the help overlay and the data-source picker by
+  their rendered content — which also pins that rendering needs only `&App`.
+- `FinancialJuice` — previously the one source with no end-to-end coverage — is now
+  constructed from two adapters at the seam, so its retry-then-fallback path is tested
+  against captured RSS and X bodies.
 
 ### Fixed
 

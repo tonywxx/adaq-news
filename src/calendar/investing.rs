@@ -15,14 +15,13 @@ use reqwest::Client;
 
 use crate::calendar::CalendarEvent;
 use crate::error::NewsError;
-use crate::sources::http::{CHROME_UA, get_text};
+use crate::sources::fetch::{self, ACCEPT_JSON, BodyKind, CHROME_UA, Request};
 
 /// Upstream endpoint for economic-calendar events/occurrences.
 pub const ENDPOINT: &str =
     "https://endpoints.investing.com/pd-instruments/v1/calendars/economic/events/occurrences";
 const REFERRER: &str = "https://www.investing.com/economic-calendar/";
-/// `limit` caps each page; a single page covers the startup window.
-const LIMIT: u32 = 200;
+const LIMIT: u32 = 1000;
 
 /// Fetch economic-calendar events with `time` in `[start, end]`.
 ///
@@ -34,28 +33,54 @@ pub async fn fetch(
     end: DateTime<Utc>,
 ) -> Result<Vec<CalendarEvent>, NewsError> {
     let iso = |t: DateTime<Utc>| t.to_rfc3339_opts(SecondsFormat::Millis, true);
-    let url = format!(
-        "{endpoint}?domain_id=1&limit={LIMIT}&start_date={}&end_date={}",
-        iso(start).replace(':', "%3A"),
-        iso(end).replace(':', "%3A"),
-    );
-    let (status, _headers, body) = get_text(
-        client,
-        &url,
-        "investing",
-        CHROME_UA,
-        Some(REFERRER),
-        Some("application/json, text/plain, */*"),
-    )
-    .await?;
-    if !status.is_success() {
-        return Err(NewsError::UpstreamStatus(status.as_u16()));
-    }
-    if !crate::util::looks_like_json(&body) {
-        return Err(NewsError::UnparseableBody);
-    }
-    let v: serde_json::Value = serde_json::from_str(&body)?;
+    let mut base = reqwest::Url::parse(endpoint)
+        .map_err(|e| NewsError::Http("investing".into(), e.to_string()))?;
+    base.query_pairs_mut()
+        .append_pair("domain_id", "1")
+        .append_pair("limit", &LIMIT.to_string())
+        .append_pair("start_date", &iso(start))
+        .append_pair("end_date", &iso(end));
+    let mut events = Vec::new();
+    let mut cursors = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut url = base.clone();
+    loop {
+        // Status and anti-bot policy live in `fetch::get`; a 403 from Cloudflare
+        // arrives here as `UpstreamStatus`/`UnparseableBody`, which is what triggers
+        // the Wallstreetcn fallback.
+        let body = fetch::get(Request {
+            client,
+            url: url.as_str(),
+            source_id: "investing",
+            ua: CHROME_UA,
+            referer: Some(REFERRER),
+            accept: Some(ACCEPT_JSON),
+            kind: BodyKind::Json,
+        })
+        .await?;
+        let v: serde_json::Value = BodyKind::Json.parse_json(&body)?;
 
+        if !v["events"].is_array() || !v["occurrences"].is_array() {
+            return Err(NewsError::UnparseableBody);
+        }
+        append_page(&v, &mut events, &mut seen);
+        let cursor = match &v["next_page_cursor"] {
+            serde_json::Value::Null => break,
+            serde_json::Value::String(s) if s.is_empty() => break,
+            serde_json::Value::String(s) if cursors.insert(s.clone()) => s,
+            _ => return Err(NewsError::UnparseableBody),
+        };
+        url = base.clone();
+        url.query_pairs_mut().append_pair("cursor", cursor);
+    }
+    Ok(events)
+}
+
+fn append_page(
+    v: &serde_json::Value,
+    events: &mut Vec<CalendarEvent>,
+    seen: &mut std::collections::HashSet<i64>,
+) {
     let mut meta: std::collections::HashMap<i64, &serde_json::Value> = Default::default();
     for ev in v["events"].as_array().into_iter().flatten() {
         if let Some(id) = ev["event_id"].as_i64() {
@@ -63,7 +88,6 @@ pub async fn fetch(
         }
     }
 
-    let mut events = Vec::new();
     for occ in v["occurrences"].as_array().into_iter().flatten() {
         let time = match occ["occurrence_time"].as_str().and_then(|s| {
             DateTime::parse_from_rfc3339(s)
@@ -93,6 +117,11 @@ pub async fn fetch(
             Some("high") => 3,
             _ => 0,
         };
+        if let Some(id) = occ["occurrence_id"].as_i64()
+            && !seen.insert(id)
+        {
+            continue;
+        }
         events.push(CalendarEvent {
             time,
             country: String::new(),
@@ -105,7 +134,6 @@ pub async fn fetch(
             source: "investing",
         });
     }
-    Ok(events)
 }
 
 /// Extract a JSON value as `Some(String)` when present and meaningful.
@@ -145,7 +173,7 @@ mod tests {
             {"occurrence_id":3,"event_id":99,"occurrence_time":"bad-time","actual":null},
             {"occurrence_id":4,"event_id":1234,"occurrence_time":"2026-08-12T00:00:00Z","actual":1}
         ],
-        "next_page_cursor":"..."
+        "next_page_cursor":null
     }"#;
 
     #[tokio::test]
@@ -156,7 +184,7 @@ mod tests {
                 .times(1)
                 .respond_with(status_code(200).body(BODY.to_string())),
         );
-        let client = crate::sources::http::shared_client();
+        let client = crate::sources::fetch::feed_client();
         let endpoint = server.url_str("/calendar");
         let start = Utc.with_ymd_and_hms(2026, 8, 10, 0, 0, 0).unwrap();
         let end = Utc.with_ymd_and_hms(2026, 8, 17, 0, 0, 0).unwrap();
@@ -183,6 +211,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cursor_pages_keep_simultaneous_releases_and_remove_overlap() {
+        let server = Server::run();
+        let first = BODY.replace("cursor\":null", "cursor\":\"a+/=\"");
+        let second = BODY.replace("\"occurrence_id\":1", "\"occurrence_id\":5");
+        server.expect(
+            Expectation::matching(request::query(matches(r"end_date=[^&]+$")))
+                .times(1)
+                .respond_with(status_code(200).body(first)),
+        );
+        server.expect(
+            Expectation::matching(request::query(matches("cursor=a%2B%2F%3D$")))
+                .times(1)
+                .respond_with(status_code(200).body(second)),
+        );
+        let now = Utc::now();
+        let rows = fetch(
+            &fetch::feed_client(),
+            &server.url_str("/calendar"),
+            now,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].time, rows[2].time);
+    }
+
+    #[tokio::test]
+    async fn repeated_cursor_returns_error_instead_of_partial_data() {
+        let server = Server::run();
+        server.expect(Expectation::matching(any()).times(2).respond_with(
+            status_code(200).body(BODY.replace("cursor\":null", "cursor\":\"loop\"")),
+        ));
+        let now = Utc::now();
+        assert!(matches!(
+            fetch(
+                &fetch::feed_client(),
+                &server.url_str("/calendar"),
+                now,
+                now
+            )
+            .await,
+            Err(NewsError::UnparseableBody)
+        ));
+    }
+
+    #[tokio::test]
     async fn waf_block_page_is_unparseable() {
         let server = Server::run();
         server.expect(
@@ -190,7 +265,7 @@ mod tests {
                 .times(1)
                 .respond_with(status_code(200).body("403".to_string())),
         );
-        let client = crate::sources::http::shared_client();
+        let client = crate::sources::fetch::feed_client();
         let endpoint = server.url_str("/calendar");
         let start = Utc.with_ymd_and_hms(2026, 8, 10, 0, 0, 0).unwrap();
         let end = Utc.with_ymd_and_hms(2026, 8, 17, 0, 0, 0).unwrap();
@@ -201,20 +276,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cloudflare_403_is_surfaced_as_status() {
+    async fn cloudflare_403_is_a_transient_block_not_a_status() {
         let server = Server::run();
         server.expect(
             Expectation::matching(any())
                 .times(1)
                 .respond_with(status_code(403).body("403".to_string())),
         );
-        let client = crate::sources::http::shared_client();
+        let client = crate::sources::fetch::feed_client();
         let endpoint = server.url_str("/calendar");
         let start = Utc.with_ymd_and_hms(2026, 8, 10, 0, 0, 0).unwrap();
         let end = Utc.with_ymd_and_hms(2026, 8, 17, 0, 0, 0).unwrap();
         let err = fetch(&client, &endpoint, start, end)
             .await
             .expect_err("403 must error");
-        assert!(matches!(err, NewsError::UpstreamStatus(403)), "got {err:?}");
+        // A 403 whose body is a Cloudflare page, not the JSON we asked for, is
+        // reported as the transient it is — which is also what trips the
+        // Wallstreetcn fallback.
+        assert!(matches!(err, NewsError::UnparseableBody), "got {err:?}");
     }
 }

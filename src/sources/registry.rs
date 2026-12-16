@@ -1,21 +1,58 @@
-//! The source registry — the single source of truth for "which sources exist".
+//! The source registry — one data table describing every news source the library
+//! knows, plus the presets that bundle them into a run mode.
 //!
-//! Every place that used to hand-maintain the source set now derives from here:
-//! the config `RunMode`, the CLI subcommands, the poller wiring, and the
-//! English-source flag. Adding a source is one new `SourceSpec` row, not five
-//! edits across four files.
+//! A row here is the *whole* declaration of a source: its identity, how it is
+//! labelled in the TUI, whether it needs translating, how often it may be polled,
+//! and which adapter reads it. Adding a feed is one spec plus one row, where it
+//! used to be a module of boilerplate, a `build_*` wrapper, a `SPECS` row, a
+//! `PRESETS` edit, and two lookup tables in the TUI's renderer.
 
 use std::time::Duration;
 
 use crate::source::NewsSource;
-use crate::sources::{
-    Cailianpress, Eastmoney, FinancialJuice, Jin10, RssSource, Sina7x24, Tonghuashun,
-};
+use crate::sources::cailianpress::Cailianpress;
+use crate::sources::eastmoney::Eastmoney;
+use crate::sources::financialjuice::FinancialJuice;
+use crate::sources::flash::{self, FlashSpec};
+use crate::sources::rss::RssSource;
+
+/// The colour that identifies a source in the news list and status bar. Declared
+/// in frontend-neutral terms so the library stays free of terminal types; the TUI
+/// maps each name onto its own palette.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FeedColor {
+    Cyan,
+    Magenta,
+    Blue,
+    Green,
+    Yellow,
+    Red,
+    LightRed,
+    LightCyan,
+    White,
+}
+
+/// Which adapter reads this source, and with what parameters.
+pub enum Feed {
+    /// A JSON array of timestamped items; the recipe lives in the spec.
+    Flash(&'static FlashSpec),
+    /// A plain RSS feed at `endpoint`.
+    Rss {
+        endpoint: &'static str,
+        referer: &'static str,
+    },
+    /// Paginated by a `MaxID` path segment rather than a timestamp.
+    Eastmoney,
+    /// Takes its cursor in the request, not just the response.
+    Cailianpress,
+    /// RSS with an X guest-page adapter behind it when Cloudflare throttles.
+    FinancialJuice,
+}
 
 /// Which news sources to monitor — mirrors the CLI subcommands.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum RunMode {
-    /// Monitor all news sources (default)
+    /// Monitor the recommended bilingual feeds (default)
     #[default]
     Live,
     /// Cailianpress only
@@ -41,7 +78,23 @@ pub enum RunMode {
 }
 
 impl RunMode {
-    /// Parse a config string into `RunMode`.
+    /// Every mode, exactly once. The coverage tests and the TUI's `n`-key cycle
+    /// derive from this instead of repeating the variant list.
+    pub const ALL: [RunMode; 11] = [
+        RunMode::Live,
+        RunMode::Cls,
+        RunMode::Em,
+        RunMode::Fj,
+        RunMode::Gn,
+        RunMode::Yahoo,
+        RunMode::En,
+        RunMode::Jin10,
+        RunMode::Sina,
+        RunMode::Tonghuashun,
+        RunMode::Once,
+    ];
+
+    /// Parse a config string into a `RunMode`, defaulting to `Live`.
     pub fn parse(s: &str) -> RunMode {
         match s {
             "cls" => RunMode::Cls,
@@ -63,47 +116,30 @@ impl RunMode {
 pub struct SourceSpec {
     pub id: &'static str,
     pub display: &'static str,
+    /// Three-letter label the TUI shows beside an item.
+    pub abbr: &'static str,
+    pub color: FeedColor,
+    /// Whether the feed is English-language, i.e. worth translating.
     pub is_english: bool,
-    pub build: fn() -> Box<dyn NewsSource>,
     /// Floor on the poll interval. FinancialJuice sits behind Cloudflare, which
     /// throttles to ~1 req/min, so we never poll it faster than this even when
-    /// `--interval` is smaller (the poller also honors `Retry-After`).
+    /// `--interval` is smaller (the poller also honours `Retry-After`).
     pub min_interval: Duration,
+    pub feed: Feed,
 }
 
-fn build_cailianpress() -> Box<dyn NewsSource> {
-    Box::new(Cailianpress::new())
-}
-fn build_eastmoney() -> Box<dyn NewsSource> {
-    Box::new(Eastmoney::new())
-}
-fn build_financialjuice() -> Box<dyn NewsSource> {
-    Box::new(FinancialJuice::new())
-}
-fn build_google() -> Box<dyn NewsSource> {
-    Box::new(RssSource::new(
-        "google",
-        "Google News",
-        "https://news.google.com/rss/search?q=finance+OR+markets+OR+stocks&hl=en-US&gl=US&ceid=US:en",
-        "https://news.google.com/",
-    ))
-}
-fn build_yahoo() -> Box<dyn NewsSource> {
-    Box::new(RssSource::new(
-        "yahoo",
-        "Yahoo Finance",
-        "https://finance.yahoo.com/news/rssindex",
-        "https://finance.yahoo.com/news",
-    ))
-}
-fn build_jin10() -> Box<dyn NewsSource> {
-    Box::new(Jin10::new())
-}
-fn build_sina() -> Box<dyn NewsSource> {
-    Box::new(Sina7x24::new())
-}
-fn build_tonghuashun() -> Box<dyn NewsSource> {
-    Box::new(Tonghuashun::new())
+impl SourceSpec {
+    fn build(&self) -> Box<dyn NewsSource> {
+        match self.feed {
+            Feed::Flash(spec) => Box::new(flash::FlashFeed::new(self.id, self.display, spec)),
+            Feed::Rss { endpoint, referer } => {
+                Box::new(RssSource::new(self.id, self.display, endpoint, referer))
+            }
+            Feed::Eastmoney => Box::new(Eastmoney::new()),
+            Feed::Cailianpress => Box::new(Cailianpress::new()),
+            Feed::FinancialJuice => Box::new(FinancialJuice::new()),
+        }
+    }
 }
 
 /// All sources known to the library, in display order.
@@ -111,60 +147,86 @@ static SPECS: &[SourceSpec] = &[
     SourceSpec {
         id: "cailianpress",
         display: "财联社",
+        abbr: "CLS",
+        color: FeedColor::LightCyan,
         is_english: false,
-        build: build_cailianpress,
         min_interval: Duration::from_secs(0),
+        feed: Feed::Cailianpress,
     },
     SourceSpec {
         id: "eastmoney",
         display: "东方财富",
+        abbr: "EMD",
+        color: FeedColor::Cyan,
         is_english: false,
-        build: build_eastmoney,
         min_interval: Duration::from_secs(0),
+        feed: Feed::Eastmoney,
     },
     SourceSpec {
         id: "financialjuice",
         display: "FinancialJuice",
+        abbr: "FJU",
+        color: FeedColor::Yellow,
         is_english: true,
-        build: build_financialjuice,
         min_interval: Duration::from_secs(60),
+        feed: Feed::FinancialJuice,
     },
     SourceSpec {
         id: "google",
         display: "Google News",
+        abbr: "GOO",
+        color: FeedColor::Red,
         is_english: true,
-        build: build_google,
         min_interval: Duration::from_secs(0),
+        feed: Feed::Rss {
+            endpoint: "https://news.google.com/rss/search?q=finance+OR+markets+OR+stocks&hl=en-US&gl=US&ceid=US:en",
+            referer: "https://news.google.com/",
+        },
     },
     SourceSpec {
         id: "yahoo",
         display: "Yahoo Finance",
+        abbr: "YAH",
+        color: FeedColor::LightRed,
         is_english: true,
-        build: build_yahoo,
         min_interval: Duration::from_secs(0),
+        feed: Feed::Rss {
+            endpoint: "https://finance.yahoo.com/news/rssindex",
+            referer: "https://finance.yahoo.com/news",
+        },
     },
     SourceSpec {
         id: "jin10",
         display: "金十数据",
+        abbr: "J10",
+        color: FeedColor::Magenta,
         is_english: false,
-        build: build_jin10,
         min_interval: Duration::from_secs(0),
+        feed: Feed::Flash(&flash::JIN10),
     },
     SourceSpec {
         id: "sina",
         display: "新浪7x24",
+        abbr: "SIN",
+        color: FeedColor::Blue,
         is_english: false,
-        build: build_sina,
         min_interval: Duration::from_secs(0),
+        feed: Feed::Flash(&flash::SINA),
     },
     SourceSpec {
         id: "10jqka",
         display: "同花顺",
+        abbr: "THS",
+        color: FeedColor::Green,
         is_english: false,
-        build: build_tonghuashun,
         min_interval: Duration::from_secs(0),
+        feed: Feed::Flash(&flash::TONGHUASHUN),
     },
 ];
+
+/// Linked Chinese coverage, English macro headlines and Chinese flash updates.
+/// Live, Once and the TUI recommendation share this exact selection.
+const LIVE_SOURCES: &[&str] = &["eastmoney", "financialjuice", "sina"];
 
 /// One run-mode preset: the named bundle of sources a user can select, plus
 /// whether it appears in the TUI's `n`-key cycle. This is the single source of
@@ -176,29 +238,23 @@ pub struct Preset {
     pub mode: RunMode,
     pub source_ids: &'static [&'static str],
     /// Whether this mode is offered in the TUI's `n`-key cycle. `Once` is
-    /// excluded (meaningless in a live TUI) and `Yahoo` is best-effort only.
+    /// excluded (meaningless in a live TUI). CLS and Yahoo are opt-in only.
     pub tui_cycle: bool,
 }
 
 /// All run-mode presets, in TUI cycle order. Every `RunMode` variant has exactly
-/// one row — see the `covers_all_modes` test — so a missing preset is caught.
+/// one row — see `presets_cover_every_run_mode_exactly_once`, which also checks
+/// the row count so a new variant cannot slip in unpaired.
 pub static PRESETS: &[Preset] = &[
     Preset {
         mode: RunMode::Live,
-        source_ids: &[
-            "eastmoney",
-            "jin10",
-            "sina",
-            "10jqka",
-            "financialjuice",
-            "google",
-        ],
+        source_ids: LIVE_SOURCES,
         tui_cycle: true,
     },
     Preset {
         mode: RunMode::Cls,
         source_ids: &["cailianpress"],
-        tui_cycle: true,
+        tui_cycle: false,
     },
     Preset {
         mode: RunMode::Em,
@@ -238,14 +294,7 @@ pub static PRESETS: &[Preset] = &[
     // `Once` reuses the Live source set but is not a live TUI mode.
     Preset {
         mode: RunMode::Once,
-        source_ids: &[
-            "eastmoney",
-            "jin10",
-            "sina",
-            "10jqka",
-            "financialjuice",
-            "google",
-        ],
+        source_ids: LIVE_SOURCES,
         tui_cycle: false,
     },
     Preset {
@@ -256,19 +305,21 @@ pub static PRESETS: &[Preset] = &[
 ];
 
 /// Sources registered for a run mode, each paired with its effective interval
-/// (the configured interval, raised to the source's floor). The source set
-/// comes from the matching [`PRESETS`] row.
+/// (the configured interval, raised to the source's floor). The source set comes
+/// from the matching [`PRESETS`] row.
 pub fn sources_for_mode(mode: RunMode, interval: Duration) -> Vec<(Box<dyn NewsSource>, Duration)> {
-    let ids = PRESETS
+    sources_for_ids(ids_for_mode(mode), interval)
+}
+
+/// The source ids backing a `RunMode` preset, in registry order. This is a lookup
+/// against [`PRESETS`], not a build: reading a mode's ids used to construct every
+/// one of its adapters just to ask them for their own id.
+pub fn ids_for_mode(mode: RunMode) -> &'static [&'static str] {
+    PRESETS
         .iter()
         .find(|p| p.mode == mode)
         .map(|p| p.source_ids)
-        .unwrap_or(&[]);
-    SPECS
-        .iter()
-        .filter(|s| ids.contains(&s.id))
-        .map(|s| ((s.build)(), interval.max(s.min_interval)))
-        .collect()
+        .unwrap_or(&[])
 }
 
 /// The run modes the TUI cycles through with the `n` key, in [`PRESETS`] order.
@@ -280,24 +331,36 @@ pub fn tui_modes() -> Vec<RunMode> {
         .collect()
 }
 
-/// Whether a source id names an English-language feed (needs translation).
-pub fn is_english(id: &str) -> bool {
-    SPECS.iter().any(|s| s.id == id && s.is_english)
-}
-
 /// Every registered source spec, in display order (the list the TUI picker
 /// renders for multi-select).
 pub fn all_source_specs() -> &'static [SourceSpec] {
     SPECS
 }
 
-/// The source ids backing a `RunMode` preset (used to map a preset the `n` key
-/// cycles through onto the `news_sources` set the TUI actually keeps).
-pub fn ids_for_mode(mode: RunMode) -> Vec<&'static str> {
-    sources_for_mode(mode, Duration::ZERO)
-        .into_iter()
-        .map(|(s, _)| s.id())
-        .collect()
+fn spec(id: &str) -> Option<&'static SourceSpec> {
+    SPECS.iter().find(|s| s.id == id)
+}
+
+/// Whether a source id names an English-language feed (needs translation).
+pub fn is_english(id: &str) -> bool {
+    spec(id).is_some_and(|s| s.is_english)
+}
+
+/// Display name for a source id (falls back to the id itself).
+pub fn source_display(id: &str) -> String {
+    spec(id)
+        .map(|s| s.display.to_string())
+        .unwrap_or_else(|| id.to_string())
+}
+
+/// The label and colour the TUI renders beside an item from `id`. An unknown id
+/// degrades to `???` rather than panicking, so a stale item cannot take the
+/// terminal down.
+pub fn source_tag(id: &str) -> (&'static str, FeedColor) {
+    match spec(id) {
+        Some(s) => (s.abbr, s.color),
+        None => ("???", FeedColor::White),
+    }
 }
 
 /// Build the poller sources for an explicit, possibly multi-select, set of
@@ -306,38 +369,48 @@ pub fn sources_for_ids(ids: &[&str], interval: Duration) -> Vec<(Box<dyn NewsSou
     SPECS
         .iter()
         .filter(|s| ids.contains(&s.id))
-        .map(|s| ((s.build)(), interval.max(s.min_interval)))
+        .map(|s| (s.build(), interval.max(s.min_interval)))
         .collect()
-}
-
-/// Human-readable display name for a source id (falls back to the id itself).
-pub fn source_display(id: &str) -> String {
-    SPECS
-        .iter()
-        .find(|s| s.id == id)
-        .map(|s| s.display.to_string())
-        .unwrap_or_else(|| id.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Each mode's CLI/config string, exactly one per variant.
+    const MODE_STRINGS: [(&str, RunMode); 11] = [
+        ("live", RunMode::Live),
+        ("cls", RunMode::Cls),
+        ("em", RunMode::Em),
+        ("fj", RunMode::Fj),
+        ("gn", RunMode::Gn),
+        ("yahoo", RunMode::Yahoo),
+        ("en", RunMode::En),
+        ("jin10", RunMode::Jin10),
+        ("sina", RunMode::Sina),
+        ("ths", RunMode::Tonghuashun),
+        ("once", RunMode::Once),
+    ];
+
     #[test]
-    fn run_mode_parse_all_values() {
-        assert_eq!(RunMode::parse("live"), RunMode::Live);
-        assert_eq!(RunMode::parse("once"), RunMode::Once);
-        assert_eq!(RunMode::parse("cls"), RunMode::Cls);
-        assert_eq!(RunMode::parse("em"), RunMode::Em);
-        assert_eq!(RunMode::parse("fj"), RunMode::Fj);
-        assert_eq!(RunMode::parse("gn"), RunMode::Gn);
-        assert_eq!(RunMode::parse("yahoo"), RunMode::Yahoo);
-        assert_eq!(RunMode::parse("en"), RunMode::En);
+    fn run_mode_parse_reaches_every_variant() {
+        for (string, mode) in MODE_STRINGS {
+            assert_eq!(RunMode::parse(string), mode, "{string}");
+        }
         // Unknown strings fall back to Live.
         assert_eq!(RunMode::parse("bogus"), RunMode::Live);
     }
 
-    fn ids_for(mode: RunMode) -> Vec<&'static str> {
+    #[test]
+    fn every_mode_has_exactly_one_string() {
+        assert_eq!(MODE_STRINGS.len(), RunMode::ALL.len());
+        for mode in RunMode::ALL {
+            let named = MODE_STRINGS.iter().filter(|(_, m)| *m == mode).count();
+            assert_eq!(named, 1, "{mode:?} has {named} CLI strings");
+        }
+    }
+
+    fn built_ids(mode: RunMode) -> Vec<&'static str> {
         sources_for_mode(mode, Duration::from_secs(15))
             .into_iter()
             .map(|(s, _)| s.id())
@@ -348,33 +421,47 @@ mod tests {
     fn sources_for_mode_selects_expected_ids() {
         // Order follows the SPECS display order (as the registry emits them).
         assert_eq!(
-            ids_for(RunMode::Live),
-            vec![
-                "eastmoney",
-                "financialjuice",
-                "google",
-                "jin10",
-                "sina",
-                "10jqka"
-            ]
+            built_ids(RunMode::Live),
+            vec!["eastmoney", "financialjuice", "sina"]
         );
-        assert_eq!(ids_for(RunMode::Em), vec!["eastmoney"]);
-        assert_eq!(ids_for(RunMode::Fj), vec!["financialjuice"]);
-        assert_eq!(ids_for(RunMode::En), vec!["financialjuice", "google"]);
-        assert_eq!(ids_for(RunMode::Jin10), vec!["jin10"]);
-        assert_eq!(ids_for(RunMode::Sina), vec!["sina"]);
-        assert_eq!(ids_for(RunMode::Tonghuashun), vec!["10jqka"]);
-        assert_eq!(
-            ids_for(RunMode::Once),
-            vec![
-                "eastmoney",
-                "financialjuice",
-                "google",
-                "jin10",
-                "sina",
-                "10jqka"
-            ]
-        );
+        assert_eq!(built_ids(RunMode::Em), vec!["eastmoney"]);
+        assert_eq!(built_ids(RunMode::Fj), vec!["financialjuice"]);
+        assert_eq!(built_ids(RunMode::En), vec!["financialjuice", "google"]);
+        assert_eq!(built_ids(RunMode::Cls), vec!["cailianpress"]);
+        assert_eq!(built_ids(RunMode::Jin10), vec!["jin10"]);
+        assert_eq!(built_ids(RunMode::Sina), vec!["sina"]);
+        assert_eq!(built_ids(RunMode::Tonghuashun), vec!["10jqka"]);
+        assert_eq!(built_ids(RunMode::Once), built_ids(RunMode::Live));
+    }
+
+    #[test]
+    fn a_preset_lists_the_same_sources_it_builds() {
+        // The ids the TUI shows and the adapters the poller gets must name the
+        // same set; order differs by design (a preset lists its own order, the
+        // registry emits display order).
+        for mode in RunMode::ALL {
+            let mut built = built_ids(mode);
+            built.sort_unstable();
+            let mut listed: Vec<&str> = ids_for_mode(mode).to_vec();
+            listed.sort_unstable();
+            assert_eq!(
+                listed, built,
+                "{mode:?}: preset ids drifted from built sources"
+            );
+        }
+    }
+
+    #[test]
+    fn every_preset_id_names_a_registered_source() {
+        for preset in PRESETS {
+            for id in preset.source_ids {
+                assert!(
+                    spec(id).is_some(),
+                    "{:?} preset names unregistered source {id:?}",
+                    preset.mode
+                );
+            }
+        }
     }
 
     #[test]
@@ -409,35 +496,36 @@ mod tests {
     }
 
     #[test]
+    fn source_tag_covers_the_registry_and_degrades_for_unknowns() {
+        for s in all_source_specs() {
+            let (abbr, color) = source_tag(s.id);
+            assert_eq!(abbr, s.abbr, "{}", s.id);
+            assert_eq!(abbr.chars().count(), 3, "{}", s.id);
+            // `White` is the unknown-id colour, so no registered source wears it.
+            assert_ne!(color, FeedColor::White, "{}", s.id);
+        }
+        assert_eq!(source_tag("bogus"), ("???", FeedColor::White));
+        assert_eq!(source_display("bogus"), "bogus");
+        assert_eq!(source_display("sina"), "新浪7x24");
+    }
+
+    #[test]
     fn presets_cover_every_run_mode_exactly_once() {
-        // Every RunMode variant must have exactly one preset row, so a missing
-        // or duplicated mode is caught instead of silently yielding no sources.
-        let all = [
-            RunMode::Live,
-            RunMode::Cls,
-            RunMode::Em,
-            RunMode::Fj,
-            RunMode::Gn,
-            RunMode::Yahoo,
-            RunMode::En,
-            RunMode::Jin10,
-            RunMode::Sina,
-            RunMode::Tonghuashun,
-            RunMode::Once,
-        ];
-        for m in all {
+        // Every RunMode variant must have exactly one preset row, so a missing or
+        // duplicated mode is caught instead of silently yielding no sources.
+        for m in RunMode::ALL {
             let count = PRESETS.iter().filter(|p| p.mode == m).count();
             assert_eq!(count, 1, "mode {m:?} should have exactly one preset");
         }
         assert_eq!(
             PRESETS.len(),
-            all.len(),
+            RunMode::ALL.len(),
             "preset count drifted from mode count"
         );
     }
 
     #[test]
-    fn tui_modes_excludes_once_and_yahoo() {
+    fn tui_modes_exclude_once_and_unavailable_feeds() {
         let modes = tui_modes();
         assert!(modes.contains(&RunMode::Live));
         assert!(modes.contains(&RunMode::Tonghuashun));
@@ -449,6 +537,7 @@ mod tests {
             !modes.contains(&RunMode::Yahoo),
             "Yahoo is best-effort only"
         );
-        assert_eq!(modes.len(), 9);
+        assert!(!modes.contains(&RunMode::Cls));
+        assert_eq!(modes.len(), 8);
     }
 }

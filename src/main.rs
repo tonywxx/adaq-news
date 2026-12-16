@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use adaq_news::model::NewsItem;
+use adaq_news::sources::fetch;
 use adaq_news::sources::registry::{is_english, sources_for_mode};
 use adaq_news::{CalendarEvent, CalendarSource, Poller, RunMode};
 use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
@@ -17,8 +18,12 @@ use reqwest::Client;
 use tokio::sync::{Notify, mpsc};
 
 mod cli_config;
+mod enrichment;
+mod headlines;
 mod llm;
+mod output;
 mod tui;
+use cli_config::schema::OutputFormat;
 
 use cli_config::SayMode;
 
@@ -26,7 +31,7 @@ use cli_config::SayMode;
 #[command(
     name = "adaq-news",
     version,
-    about = "adaq financial news TTS reader (Cailianpress / Eastmoney / FinancialJuice / Google News)"
+    about = "Financial news and economic calendar reader"
 )]
 struct Cli {
     /// Path to a TOML config file. Defaults to ./adaq-news.toml.
@@ -38,65 +43,15 @@ struct Cli {
     #[arg(long, global = true)]
     reset_config: bool,
 
-    /// Disable macOS `say` TTS (display only)
-    #[arg(long, global = true)]
-    no_speech: bool,
-
-    /// Disable AI real-time stock-impact analysis
-    #[arg(long, global = true)]
-    no_analysis: bool,
-
-    /// Force Chinese translation of English news even when AI analysis is on
-    /// (by default, English news with analysis enabled is not translated)
-    #[arg(long, global = true)]
-    force_translate: bool,
-
-    /// Output language for translation + analysis prompts (e.g. "简体中文",
-    /// "English"). Default: 简体中文.
-    #[arg(long, global = true)]
-    language: Option<String>,
-
-    /// Backend name for BOTH translation and analysis (e.g. "ollama",
-    /// "lmstudio", or a name defined under [llm] in the config). When
-    /// given, --translate-backend / --analysis-backend are ignored.
-    #[arg(long, global = true)]
-    general_backend: Option<String>,
-
-    /// Backend name for translation.
-    #[arg(long, global = true)]
-    translate_backend: Option<String>,
-
-    /// Backend name for AI analysis.
-    #[arg(long, global = true)]
-    analysis_backend: Option<String>,
-
-    /// What `say` should speak: both / news / analysis (overrides config)
-    #[arg(long, value_enum, global = true)]
-    say_mode: Option<SayMode>,
-
-    /// Backfill window in minutes (default 0 = only new items after start)
-    #[arg(long, global = true)]
-    backfill: Option<u64>,
-
-    /// Polling interval in seconds (applies to all sources)
-    #[arg(long, global = true)]
-    interval: Option<u64>,
-
-    /// macOS `say` speech rate in words/min (default 380)
-    #[arg(long, global = true)]
-    rate: Option<u32>,
-
-    /// macOS `say` voice (e.g. "Ting-Ting"); defaults to the system voice
-    #[arg(long, global = true)]
-    voice: Option<String>,
-
     /// Print the past-week economic calendar and exit (no news loop)
     #[arg(long, global = true)]
     calendar: bool,
 
-    /// Economic-calendar source: investing (default) or wallstreetcn
-    #[arg(long, global = true)]
-    calendar_source: Option<String>,
+    // Every overridable setting and its flag are declared once, in
+    // `cli_config::CliOverrides` — see the note there on why this is flattened
+    // rather than mirrored here.
+    #[command(flatten)]
+    overrides: cli_config::CliOverrides,
 
     #[command(subcommand)]
     cmd: Option<Commands>,
@@ -104,7 +59,9 @@ struct Cli {
 
 #[derive(Clone, Subcommand)]
 enum Commands {
-    /// Monitor all news sources (default)
+    /// Probe registered feeds, calendars and configured models (sends a ping).
+    Doctor,
+    /// Monitor Eastmoney, FinancialJuice and Sina 7x24 (default)
     Live,
     /// Cailianpress only
     Cls,
@@ -144,7 +101,7 @@ fn commands_to_runmode(cmd: Option<Commands>) -> Option<RunMode> {
         Commands::Sina => RunMode::Sina,
         Commands::Ths => RunMode::Tonghuashun,
         // The TUI has no RunMode; it runs the whole app in the terminal.
-        Commands::Tui => RunMode::Live,
+        Commands::Tui | Commands::Doctor => RunMode::Live,
         Commands::Once => RunMode::Once,
     })
 }
@@ -197,10 +154,10 @@ async fn main() {
             eprintln!("错误：无法写入默认配置 {config_path}：{e}");
             std::process::exit(1);
         }
-        println!(
+        eprintln!(
             "首次运行：已生成默认配置文件 {config_path}，可编辑后重跑（当前使用默认设置继续）。"
         );
-        println!(
+        eprintln!(
             "First run: default config written to {config_path}; edit and rerun to customize (continuing with defaults)."
         );
     }
@@ -208,30 +165,36 @@ async fn main() {
     // Load config and resolve the full runtime configuration. CLI flags
     // override the file, which overrides the built-in defaults.
     let cfg = cli_config::load(Some(&config_path));
-    let overrides = cli_config::CliOverrides {
-        no_speech: cli.no_speech.then_some(true),
-        no_analysis: cli.no_analysis.then_some(true),
-        force_translate: cli.force_translate.then_some(true),
-        language: cli.language.clone(),
-        general_backend: cli.general_backend.clone(),
-        translate_backend: cli.translate_backend.clone(),
-        analysis_backend: cli.analysis_backend.clone(),
-        say_mode: cli.say_mode,
-        rate: cli.rate,
-        voice: cli.voice.clone(),
-        backfill: cli.backfill,
-        interval: cli.interval,
-        mode: commands_to_runmode(cli.cmd.clone()),
-        calendar_source: cli
-            .calendar_source
-            .as_deref()
-            .and_then(CalendarSource::parse),
+    let mut overrides = cli.overrides;
+    // The run-mode preset is the subcommand, not a flag.
+    overrides.mode = commands_to_runmode(cli.cmd.clone());
+    // A `[models]` entry naming a backend that exists nowhere is fatal here, at
+    // the top of the process, and not inside `resolve`.
+    let rc = match cli_config::resolve(&cfg, &overrides) {
+        Ok(rc) => rc,
+        Err(e) => {
+            eprintln!("错误：{e}");
+            std::process::exit(2);
+        }
     };
-    let rc = cli_config::resolve(&cfg, &overrides);
 
     let interval = Duration::from_secs(rc.interval);
-    let http = Client::new();
+    let http = fetch::llm_client();
 
+    if matches!(cli.cmd, Some(Commands::Doctor)) {
+        if !output::doctor(&rc, &http).await {
+            std::process::exit(1);
+        }
+        return;
+    }
+    if !cli.calendar
+        && !matches!(cli.cmd, Some(Commands::Tui))
+        && rc.format == OutputFormat::Json
+        && rc.mode != RunMode::Once
+    {
+        eprintln!("--format json requires once or --calendar; use jsonl for live news");
+        std::process::exit(2);
+    }
     // Interactive TUI mode: takes over the terminal with its own calendar and
     // news views, so the startup banner and the news loop below do not run.
     if matches!(cli.cmd, Some(Commands::Tui)) {
@@ -256,7 +219,11 @@ async fn main() {
     // non-fatal banner before the news loop.
     let end = Utc::now();
     let start = end - ChronoDuration::days(rc.calendar_days as i64);
-    let calendar_result = show_calendar(rc.calendar_source, start, end).await;
+    let calendar_result = if cli.calendar || rc.format == OutputFormat::Text {
+        show_calendar(rc.calendar_source, start, end, rc.format).await
+    } else {
+        Ok(())
+    };
     if cli.calendar {
         if let Err(msg) = calendar_result {
             eprintln!("错误：获取财经日历失败：{msg}");
@@ -279,13 +246,20 @@ async fn main() {
         poller = poller.with_source(source, src_interval);
     }
 
+    if rc.format != OutputFormat::Text {
+        output::stream(poller, &rc).await;
+        return;
+    }
+    let mut recent = headlines::Recent::default();
     // TTS is serialized by `say` itself (one background worker per process),
     // so a burst of news queues up and speaks one at a time. `present` calls
     // `say` directly; `say_wait` drains the queue on exit.
     match rc.mode {
         RunMode::Once => {
             for item in poller.poll_once().await {
-                present(&http, &item, &rc).await;
+                if recent.accept(&item) {
+                    present(&http, &item, &rc).await;
+                }
             }
             // Let queued speech finish before exiting.
             say_wait().await;
@@ -295,6 +269,9 @@ async fn main() {
             let rc_for_loop = rc.clone();
             poller
                 .run(move |item| {
+                    if !recent.accept(&item) {
+                        return;
+                    }
                     let http = http.clone();
                     let rc = rc_for_loop.clone();
                     tokio::spawn(async move {
@@ -315,15 +292,24 @@ async fn show_calendar(
     source: CalendarSource,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
+    format: OutputFormat,
 ) -> Result<(), String> {
     match source.fetch_with_fallback(start, end).await {
         Ok(fetch) => {
-            if fetch.fell_back {
+            // The library reports the fact; the wording is the CLI's own.
+            if let Some(from) = fetch.fell_back_from() {
                 eprintln!(
-                    "[calendar] Investing.com 被拦截，已回退 华尔街见闻 / blocked; fell back to Wallstreetcn."
+                    "[calendar] {} 被拦截，已回退 {} / blocked; fell back to {}.",
+                    from.display_name(),
+                    fetch.served.display_name(),
+                    fetch.served.display_name()
                 );
             }
-            print_calendar(&fetch.events, fetch.served, (end - start).num_days());
+            if format == OutputFormat::Text {
+                print_calendar(&fetch.events, fetch.served, (end - start).num_days());
+            } else {
+                output::emit(format, fetch.events.iter().map(output::calendar));
+            }
             Ok(())
         }
         Err(msg) => Err(msg),
@@ -374,29 +360,23 @@ async fn present(http: &Client, item: &NewsItem, rc: &cli_config::RuntimeConfig)
         .unwrap_or_else(|| "––:––:––".to_string());
     let src = item.source;
 
-    // English news is translated only when analysis is off, or when
-    // --force-translate is set; with analysis on it defaults to analyzing the
-    // original English (so we don't translate just to analyze the translation).
     let is_english = is_english(src);
-    let do_translate = cli_config::should_translate(is_english, analyze_on, rc.force_translate);
+    let plan = enrichment::plan(
+        is_english,
+        analyze_on,
+        rc.force_translate,
+        Default::default(),
+    );
 
     // Show the original text, and for English sources append a Chinese
     // translation below it. The translation (or original for non-English
     // sources) is what gets spoken.
     let content = item.content.clone();
-    let translation = if do_translate {
-        Some(llm::translate(http, &content, &mc.translate_backend, &mc.translate_prompt).await)
-    } else {
-        None
-    };
-    // Analyze the text that will actually be spoken (translation for English
-    // sources, original for Chinese ones). `None` => backend unavailable, skip.
+    let enrichment::Enrichment {
+        translation,
+        analysis,
+    } = enrichment::enrich(http, &content, plan, mc).await;
     let spoke = translation.as_deref().unwrap_or(&content);
-    let analysis = if analyze_on {
-        llm::analyze(http, spoke, &mc.analysis_backend, &mc.analysis_prompt).await
-    } else {
-        None
-    };
 
     print!("───[{time}]───<{src}>\n{content}");
     if let Some(t) = &translation {
