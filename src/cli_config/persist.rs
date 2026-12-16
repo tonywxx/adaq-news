@@ -172,8 +172,12 @@ mod save_tests {
 
     #[test]
     fn multiline_sources_preserve_other_settings_and_comments() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let path = file.path().to_str().unwrap();
+        // Use a temp *directory* with a plain file, not a NamedTempFile: the
+        // save atomically replaces the file via rename, which Windows refuses
+        // while another handle (the NamedTempFile) is still open (os error 5).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("adaq-news.toml");
+        let path = path.to_str().unwrap();
         for input in [
             "[tui]\nnews_sources = [\n \"old\",\n]\n",
             "",
